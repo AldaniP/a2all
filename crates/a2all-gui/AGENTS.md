@@ -7,13 +7,14 @@ This crate is the modern web dashboard for the a2all engine.
 - `src/api.rs`: HTTP/SSE endpoints backed by per-request `a2all-rpc` Unix socket connections, safe workspace file browsing/attachment reads, provider config sanitization, SemVer update checks (`is_newer_version`), and integration tests.
 - `src/main.rs`: `a2all-gui` binary (`--addr`, `--rpc`, `--workspace`); starts in recovery mode even if the engine socket is unreachable at boot.
 - `dist/index.html`: embedded single-page app served at `/`.
+- `dist/assets/*.svg`: verbatim Figma SVG icons embedded via `include_str!` and served publicly at `GET /assets/{name}` (outside `/api/*` bearer auth).
 
 ## HTTP / SSE Endpoints (under `/api/*`)
 All error responses return JSON `{ "error": "...", "code"?: <rpc_code> }`.
 
 ### Status, Health & Recovery
 - `GET /api/status` → `engine.status` (`{ version, harnesses, sessions, active_turns }`)
-- `GET /api/health` → always HTTP 200; merges `gui` + `socket` diagnostics into `engine.health`, or returns `overall: "offline"` / `"degraded"` with remediation when unreachable or timing out.
+- `GET /api/health` → always HTTP 200; merges `gui` (including `workspace_name` and `workspace_path`) + `socket` diagnostics into `engine.health`, or returns `overall: "offline"` / `"degraded"` with remediation when unreachable or timing out.
 - `POST /api/health/reconnect` → best-effort re-syncs legacy flat `~/.a2all/provider.json` when the engine has no configured providers, then returns fresh health JSON.
 - `POST /api/health/test-provider` → `provider.test`
 

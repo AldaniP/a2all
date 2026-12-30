@@ -188,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.minSize = NSSize(width: 760, height: 540)
         window.collectionBehavior = [.fullScreenPrimary]
         window.isReleasedWhenClosed = false
-        window.backgroundColor = NSColor(red: 16 / 255, green: 17 / 255, blue: 20 / 255, alpha: 1)
+        window.backgroundColor = NSColor(red: 11 / 255, green: 13 / 255, blue: 17 / 255, alpha: 1)
         window.center()
 
         let controller = WKUserContentController()
@@ -217,10 +217,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         <!doctype html>
         <html>
         <head><meta charset="utf-8"><title>a2all</title></head>
-        <body style="margin:0;background:#101114;color:#e8eaf0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:grid;place-items:center;height:100vh">
+        <body style="margin:0;background:#0b0d11;color:#f3f5f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:grid;place-items:center;height:100vh">
           <main style="text-align:center;opacity:0.9">
-            <div style="font-size:15px;letter-spacing:0.06em;text-transform:uppercase;color:#b9a7ff;margin-bottom:10px">a2all</div>
-            <div style="font-size:14px;color:#9ea3b0">Starting engine &amp; local workspace…</div>
+            <div style="font-size:15px;letter-spacing:0.06em;text-transform:uppercase;color:#93c5fd;margin-bottom:10px">a2all</div>
+            <div style="font-size:14px;color:#9ca3af">Starting engine &amp; local workspace…</div>
           </main>
         </body>
         </html>
@@ -236,16 +236,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         <!doctype html>
         <html>
         <head><meta charset="utf-8"><title>a2all</title></head>
-        <body style="margin:0;background:#101114;color:#e8eaf0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:grid;place-items:center;height:100vh">
+        <body style="margin:0;background:#0b0d11;color:#f3f5f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:grid;place-items:center;height:100vh">
           <main style="text-align:center;max-width:460px;padding:24px">
-            <h2 style="margin:0 0 8px;color:#b9a7ff;font-weight:600">a2all could not start</h2>
-            <p style="margin:0 0 18px;font-size:14px;color:#9ea3b0;line-height:1.5">\(escaped)</p>
+            <h2 style="margin:0 0 8px;color:#93c5fd;font-weight:600">a2all could not start</h2>
+            <p style="margin:0 0 18px;font-size:14px;color:#9ca3af;line-height:1.5">\(escaped)</p>
             <button onclick="window.webkit?.messageHandlers?.a2allNative?.postMessage({type:'restartBackend'})"
-                    style="background:#7762d0;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:13px;cursor:pointer;margin-right:8px">
+                    style="background:#3b82f6;color:#0b0d11;font-weight:500;border:0;border-radius:4px;padding:9px 16px;font-size:13px;cursor:pointer;margin-right:8px">
               Retry
             </button>
             <button onclick="window.webkit?.messageHandlers?.a2allNative?.postMessage({type:'openLogs'})"
-                    style="background:#23252d;color:#e8eaf0;border:1px solid #353844;border-radius:8px;padding:9px 16px;font-size:13px;cursor:pointer">
+                    style="background:#11141b;color:#f3f5f8;border:1px solid #28303e;border-radius:4px;padding:9px 16px;font-size:13px;cursor:pointer">
               Open Logs
             </button>
           </main>

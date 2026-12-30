@@ -22,6 +22,7 @@ use std::net::SocketAddr;
 pub fn router(state: api::AppState) -> Router<()> {
     api::routes(state)
         .route("/", get(api::root_handler))
+        .route("/assets/{name}", get(api::asset_handler))
         .layer(from_fn(auth_middleware))
 }
 

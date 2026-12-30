@@ -315,9 +315,18 @@ async fn status_handler(State(state): State<AppState>) -> (StatusCode, JsonResp<
 async fn build_health_json(state: &AppState) -> Value {
     let exists = state.rpc_path.exists();
     let socket_path = state.rpc_path.to_string_lossy().into_owned();
+    let workspace_name = state
+        .workspace_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("workspace");
+    let workspace_path = state.workspace_root.to_string_lossy().into_owned();
     let gui_info = json!({
         "status": "healthy",
         "version": state.app_version,
+        "workspace_name": workspace_name,
+        "workspace_path": workspace_path,
     });
     let start = Instant::now();
 
@@ -1815,6 +1824,43 @@ pub async fn root_handler() -> Html<&'static str> {
     Html(include_str!("../dist/index.html"))
 }
 
+pub async fn asset_handler(Path(name): Path<String>) -> Response {
+    let body = match name.as_str() {
+        "nav-grid-active.svg" => include_str!("../dist/assets/nav-grid-active.svg"),
+        "nav-grid.svg" => include_str!("../dist/assets/nav-grid.svg"),
+        "nav-board-active.svg" => include_str!("../dist/assets/nav-board-active.svg"),
+        "nav-board.svg" => include_str!("../dist/assets/nav-board.svg"),
+        "nav-canvas-active.svg" => include_str!("../dist/assets/nav-canvas-active.svg"),
+        "nav-canvas.svg" => include_str!("../dist/assets/nav-canvas.svg"),
+        "nav-agents-active.svg" => include_str!("../dist/assets/nav-agents-active.svg"),
+        "nav-agents.svg" => include_str!("../dist/assets/nav-agents.svg"),
+        "nav-link-active.svg" => include_str!("../dist/assets/nav-link-active.svg"),
+        "nav-link.svg" => include_str!("../dist/assets/nav-link.svg"),
+        "icon-search.svg" => include_str!("../dist/assets/icon-search.svg"),
+        "icon-shield.svg" => include_str!("../dist/assets/icon-shield.svg"),
+        "status-running.svg" => include_str!("../dist/assets/status-running.svg"),
+        "status-waiting.svg" => include_str!("../dist/assets/status-waiting.svg"),
+        "icon-wifi.svg" => include_str!("../dist/assets/icon-wifi.svg"),
+        "icon-menu.svg" => include_str!("../dist/assets/icon-menu.svg"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2356,17 +2402,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let mock_gh = Router::new().route(
-            "/repos/test/repo/releases/latest",
-            get(|| async {
-                JsonResp(json!({
-                    "tag_name": "v2.0.0",
-                    "html_url": "https://github.com/test/repo/releases/tag/v2.0.0",
-                    "body": "Major update",
-                    "published_at": "2026-12-30T00:00:00Z",
-                    "assets": [{ "name": "a2all.dmg", "browser_download_url": "https://example.com/a2all.dmg", "size": 123, "content_type": "application/x-apple-diskimage" }]
-                }))
-            }),
-        );
+        "/repos/test/repo/releases/latest",
+        get(|| async {
+            JsonResp(json!({
+                "tag_name": "v2.0.0",
+                "html_url": "https://github.com/test/repo/releases/tag/v2.0.0",
+                "body": "Major update",
+                "published_at": "2026-12-30T00:00:00Z",
+                "assets": [{ "name": "a2all.dmg", "browser_download_url": "https://example.com/a2all.dmg", "size": 123, "content_type": "application/x-apple-diskimage" }]
+            }))
+        }),
+    );
         let gh_task = tokio::spawn(async move {
             let _ = axum::serve(listener, mock_gh).await;
         });
@@ -2388,6 +2434,71 @@ mod tests {
         assert!(err["error"].as_str().is_some_and(|s| s.contains("404")));
 
         gh_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serves_embedded_svg_assets_and_404s_unknown() {
+        let _guard = ENV_LOCK.lock().await;
+        std::env::set_var("A2ALL_GUI_TOKEN", "top-secret");
+
+        let dir = temp_dir("assets");
+        let state = AppState::new(dir.join("missing.sock")).with_workspace_root(dir.clone());
+        let (base, server) = spawn_gui_server(state).await;
+        let client = reqwest::Client::new();
+
+        let expected = [
+            "nav-grid-active.svg",
+            "nav-grid.svg",
+            "nav-board-active.svg",
+            "nav-board.svg",
+            "nav-canvas-active.svg",
+            "nav-canvas.svg",
+            "nav-agents-active.svg",
+            "nav-agents.svg",
+            "nav-link-active.svg",
+            "nav-link.svg",
+            "icon-search.svg",
+            "icon-shield.svg",
+            "status-running.svg",
+            "status-waiting.svg",
+            "icon-wifi.svg",
+            "icon-menu.svg",
+        ];
+
+        for name in expected {
+            let resp = client
+                .get(format!("{base}/assets/{name}"))
+                .send()
+                .await
+                .expect("asset request");
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "asset {name} should return 200"
+            );
+            let ctype = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ctype.contains("image/svg+xml"),
+                "asset {name} content-type was {ctype}"
+            );
+            let body = resp.text().await.expect("asset body");
+            assert!(body.contains("<svg"), "asset {name} body missing <svg");
+        }
+
+        let missing = client
+            .get(format!("{base}/assets/missing.svg"))
+            .send()
+            .await
+            .expect("missing asset");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        std::env::remove_var("A2ALL_GUI_TOKEN");
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
