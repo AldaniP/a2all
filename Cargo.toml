@@ -3,6 +3,7 @@ members = [
     "crates/a2all-core",
     "crates/a2all-harness",
     "crates/a2all-doc",
+    "crates/a2all-rpc",
     "crates/a2all-engine",
 ]
 resolver = "2"

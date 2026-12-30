@@ -1,0 +1,346 @@
+//! JSON-RPC 2.0 over Unix domain sockets for local IPC.
+//!
+//! Newline-delimited JSON: each request and response is a single line of
+//! JSON. The server dispatches to a [`Service`] implementation; clients use
+//! [`Client`].
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener, UnixStream};
+
+/// Standard JSON-RPC 2.0 error codes.
+pub const PARSE_ERROR: i32 = -32700;
+pub const INVALID_REQUEST: i32 = -32600;
+pub const METHOD_NOT_FOUND: i32 = -32601;
+pub const INVALID_PARAMS: i32 = -32602;
+pub const INTERNAL_ERROR: i32 = -32603;
+
+/// A JSON-RPC 2.0 error object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
+/// Helper: build a METHOD_NOT_FOUND error for `method`.
+pub fn method_not_found(method: &str) -> RpcError {
+    RpcError::new(METHOD_NOT_FOUND, format!("method not found: {method}"))
+}
+
+/// Helper: build an INVALID_PARAMS error.
+pub fn invalid_params(message: impl Into<String>) -> RpcError {
+    RpcError::new(INVALID_PARAMS, message)
+}
+
+/// Helper: build an INTERNAL_ERROR error.
+pub fn internal_error(message: impl Into<String>) -> RpcError {
+    RpcError::new(INTERNAL_ERROR, message)
+}
+
+/// A JSON-RPC 2.0 request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub jsonrpc: String,
+    pub id: Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: Option<Value>,
+}
+
+/// A JSON-RPC 2.0 response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl Response {
+    fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".into(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn fail(id: Value, error: RpcError) -> Self {
+        Self {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Server-side dispatch: implement this to expose RPC methods.
+#[async_trait]
+pub trait Service: Send {
+    /// Handle one request. Return a result value or an RPC error.
+    async fn on_request(&mut self, method: &str, params: &Value) -> Result<Value, RpcError>;
+}
+
+/// Serve JSON-RPC on a Unix socket. Connections are handled sequentially.
+pub async fn serve(listener: UnixListener, service: &mut impl Service) -> io::Result<()> {
+    loop {
+        let (stream, _addr) = listener.accept().await?;
+        handle_connection(stream, service).await;
+    }
+}
+
+/// Handle one client connection (multiple request/response pairs).
+pub async fn handle_connection(stream: UnixStream, service: &mut impl Service) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = dispatch_line(&line, service).await;
+        let json = match serde_json::to_string(&response) {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        if write_line(&mut write_half, &json).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// One request line -> one response.
+async fn dispatch_line(line: &str, service: &mut impl Service) -> Response {
+    match serde_json::from_str::<Request>(line.trim()) {
+        Ok(req) => {
+            let params = req.params.unwrap_or(Value::Null);
+            match service.on_request(&req.method, &params).await {
+                Ok(result) => Response::ok(req.id, result),
+                Err(err) => Response::fail(req.id, err),
+            }
+        }
+        Err(_) => Response::fail(
+            Value::Null,
+            RpcError::new(PARSE_ERROR, "request is not valid JSON"),
+        ),
+    }
+}
+
+async fn write_line(writer: &mut OwnedWriteHalf, json: &str) -> io::Result<()> {
+    writer.write_all(json.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await
+}
+
+/// A JSON-RPC client over a Unix socket.
+pub struct Client {
+    reader: BufReader<OwnedReadHalf>,
+    write: OwnedWriteHalf,
+}
+
+impl Client {
+    pub async fn connect(path: &Path) -> io::Result<Self> {
+        let stream = UnixStream::connect(path).await?;
+        let (read, write) = stream.into_split();
+        Ok(Self {
+            reader: BufReader::new(read),
+            write,
+        })
+    }
+
+    /// Call a method and return the result value.
+    pub async fn call(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, ClientError> {
+        let request = Request {
+            jsonrpc: "2.0".into(),
+            id: Value::String("req".into()),
+            method: method.into(),
+            params,
+        };
+        let json = format!(
+            "{}\n",
+            serde_json::to_string(&request).map_err(|e| ClientError::Io(io::Error::other(e)))?
+        );
+        self.write
+            .write_all(json.as_bytes())
+            .await
+            .map_err(ClientError::Io)?;
+        self.write.flush().await.map_err(ClientError::Io)?;
+
+        let mut line = String::new();
+        self.reader
+            .read_line(&mut line)
+            .await
+            .map_err(ClientError::Io)?;
+        let response: Response =
+            serde_json::from_str(&line).map_err(|_| ClientError::MalformedResponse)?;
+        match (response.result, response.error) {
+            (Some(result), None) => Ok(result),
+            (None, Some(err)) => Err(ClientError::Rpc(err)),
+            _ => Err(ClientError::MalformedResponse),
+        }
+    }
+}
+
+/// Client-side errors.
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("malformed response from server")]
+    MalformedResponse,
+    #[error("rpc error (code {}): {}", .0.code, .0.message)]
+    Rpc(RpcError),
+}
+
+/// Default socket path: `$A2ALL_SOCKET`, else `~/.a2all/a2all.sock`.
+pub fn default_socket_path() -> PathBuf {
+    if let Ok(p) = std::env::var("A2ALL_SOCKET") {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".a2all").join("a2all.sock")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Echo service: `echo` returns params, `sum` adds two ints, else method-not-found.
+    struct Echo;
+
+    #[async_trait]
+    impl Service for Echo {
+        async fn on_request(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+            match method {
+                "echo" => Ok(params.clone()),
+                "sum" => {
+                    let a = params
+                        .get("a")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "sum requires params.a"))?;
+                    let b = params
+                        .get("b")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "sum requires params.b"))?;
+                    Ok(Value::from(a + b))
+                }
+                _ => Err(RpcError::new(
+                    METHOD_NOT_FOUND,
+                    format!("method not found: {method}"),
+                )),
+            }
+        }
+    }
+
+    fn unique_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("a2all-rpc-{name}-{}.sock", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn echo_roundtrip() {
+        let path = unique_path("echo");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind");
+        let server = tokio::spawn(async move {
+            let mut svc = Echo;
+            let _ = serve(listener, &mut svc).await;
+        });
+
+        let mut client = Client::connect(&path).await.expect("connect");
+        let out = client
+            .call("echo", Some(json!({"hello": "world"})))
+            .await
+            .expect("echo ok");
+        assert_eq!(out, json!({"hello": "world"}));
+
+        let sum = client
+            .call("sum", Some(json!({"a": 2, "b": 3})))
+            .await
+            .expect("sum ok");
+        assert_eq!(sum, json!(5));
+
+        let err = client.call("nope", None).await.expect_err("method missing");
+        match err {
+            ClientError::Rpc(e) => assert_eq!(e.code, METHOD_NOT_FOUND),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn parse_error_on_garbage() {
+        let path = unique_path("parse");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind");
+        let server = tokio::spawn(async move {
+            let mut svc = Echo;
+            let _ = serve(listener, &mut svc).await;
+        });
+
+        // Raw stream: send garbage, expect a PARSE_ERROR response line.
+        let stream = UnixStream::connect(&path).await.expect("connect");
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        write.write_all(b"this is not json\n").await.expect("write");
+        write.flush().await.expect("flush");
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("read");
+        let resp: Response = serde_json::from_str(&line).expect("response json");
+        assert_eq!(resp.error.expect("has error").code, PARSE_ERROR);
+
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn error_constants() {
+        assert_eq!(PARSE_ERROR, -32700);
+        assert_eq!(INVALID_REQUEST, -32600);
+        assert_eq!(METHOD_NOT_FOUND, -32601);
+        assert_eq!(INVALID_PARAMS, -32602);
+        assert_eq!(INTERNAL_ERROR, -32603);
+    }
+
+    #[test]
+    fn response_serde_roundtrip() {
+        let resp = Response::ok(json!(1), json!(true));
+        let s = serde_json::to_string(&resp).expect("serialize");
+        let parsed: Response = serde_json::from_str(&s).expect("deserialize");
+        assert_eq!(parsed.result, Some(json!(true)));
+        assert!(parsed.error.is_none());
+    }
+}

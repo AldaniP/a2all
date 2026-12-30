@@ -30,10 +30,10 @@ dependencies = [
  "a2all-core",
  "a2all-doc",
  "a2all-harness",
+ "a2all-rpc",
  "async-trait",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
 ]
 
@@ -43,6 +43,17 @@ version = "0.1.0"
 dependencies = [
  "a2all-core",
  "async-trait",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "a2all-rpc"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]

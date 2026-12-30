@@ -7,7 +7,20 @@ This repository is the source of truth for the a2all AI harness.
 - Every crate must have its own AGENTS.md.
 - Structural edits to Rust code MUST use `ast-grep` to ensure safety.
 - All code must be performant and safe (Rust-first approach).
+- The `Harness` trait is the single control point for every agent driver.
+  Drivers declare capabilities honestly (no emulated features) and are
+  routed by instance id, never by driver kind.
 
 ## Workspace Structure
-- `crates/a2all-core`: Shared traits, types, and logic.
-- `crates/a2all-engine`: Daemon backend.
+- `crates/a2all-core`: Shared types, errors, and common logic.
+- `crates/a2all-harness`: The universal `Harness` trait and all agent drivers.
+- `crates/a2all-doc`: Durable SQLite persistence for sessions and messages.
+- `crates/a2all-rpc`: JSON-RPC 2.0 transport over Unix domain sockets.
+- `crates/a2all-engine`: Daemon backend (engine runtime + RPC service + CLI).
+
+## Roadmap
+- [x] Core types, harness trait, SQLite doc store, engine turn loop.
+- [x] JSON-RPC daemon over Unix socket + `a2all-cli` client.
+- [ ] Real harness drivers (Claude Code stream-json, ACP).
+- [ ] Plugin / scripting system for user customization.
+- [ ] GUI (Tauri) on top of the RPC daemon.
