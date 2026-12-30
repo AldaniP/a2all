@@ -15,12 +15,29 @@ DMG_PATH="$DIST_DIR/a2all-macos-${DMG_ARCH}.dmg"
 rm -rf "$ROOT_DIR/build" "$DIST_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$DIST_DIR"
 
-rustup target add "$RUST_TARGET"
-MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --target "$RUST_TARGET" -p a2all-engine -p a2all-gui
+if [[ "$RUST_TARGET" == "universal2-apple-darwin" ]]; then
+  rustup target add x86_64-apple-darwin
+  rustup target add aarch64-apple-darwin
+  MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --target x86_64-apple-darwin -p a2all-engine -p a2all-gui
+  MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --target aarch64-apple-darwin -p a2all-engine -p a2all-gui
 
-BIN_DIR="target/$RUST_TARGET/release"
-cp "$BIN_DIR/a2all-engine" "$APP_DIR/Contents/MacOS/a2all-engine"
-cp "$BIN_DIR/a2all-gui" "$APP_DIR/Contents/MacOS/a2all-gui"
+  mkdir -p "$APP_DIR/Contents/MacOS"
+  lipo -create \
+    target/x86_64-apple-darwin/release/a2all-engine \
+    target/aarch64-apple-darwin/release/a2all-engine \
+    -output "$APP_DIR/Contents/MacOS/a2all-engine"
+  lipo -create \
+    target/x86_64-apple-darwin/release/a2all-gui \
+    target/aarch64-apple-darwin/release/a2all-gui \
+    -output "$APP_DIR/Contents/MacOS/a2all-gui"
+else
+  rustup target add "$RUST_TARGET"
+  MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --target "$RUST_TARGET" -p a2all-engine -p a2all-gui
+  BIN_DIR="target/$RUST_TARGET/release"
+  cp "$BIN_DIR/a2all-engine" "$APP_DIR/Contents/MacOS/a2all-engine"
+  cp "$BIN_DIR/a2all-gui" "$APP_DIR/Contents/MacOS/a2all-gui"
+fi
+
 chmod +x "$APP_DIR/Contents/MacOS/a2all-engine" "$APP_DIR/Contents/MacOS/a2all-gui"
 
 swiftc -parse-as-library -target "$SWIFT_TARGET" macos/a2all.swift -o "$APP_DIR/Contents/MacOS/a2all"

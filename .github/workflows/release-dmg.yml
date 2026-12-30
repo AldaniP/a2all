@@ -11,41 +11,31 @@ permissions:
 
 jobs:
   build-dmg:
-    name: Build DMG (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: macos-13
-            rust_target: x86_64-apple-darwin
-            swift_target: x86_64-apple-macosx13.0
-          - arch: arm64
-            runner: macos-14
-            rust_target: aarch64-apple-darwin
-            swift_target: arm64-apple-macosx13.0
+    name: Build Universal macOS DMG
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Add Rust target
-        run: rustup target add '${{ matrix.rust_target }}'
+      - name: Add Rust targets
+        run: |
+          rustup target add x86_64-apple-darwin
+          rustup target add aarch64-apple-darwin
 
-      - name: Build and package DMG
+      - name: Build Universal app and DMG
         env:
-          RUST_TARGET: ${{ matrix.rust_target }}
-          SWIFT_TARGET: ${{ matrix.swift_target }}
-          DMG_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: universal2-apple-darwin
+          SWIFT_TARGET: x86_64-apple-macosx13.0
+          DMG_ARCH: universal
         run: ./scripts/build_macos.sh
 
-      - name: Upload release asset artifact
+      - name: Upload release DMG
         uses: actions/upload-artifact@v4
         with:
-          name: dmgs-${{ matrix.arch }}
-          path: dist/a2all-macos-${{ matrix.arch }}.dmg
+          name: a2all-macos-universal
+          path: dist/a2all-macos-universal.dmg
 
   publish:
     name: Publish GitHub release
@@ -54,13 +44,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: dmgs-*
-          merge-multiple: true
+          name: a2all-macos-universal
           path: dist
 
-      - name: Publish DMGs
+      - name: Publish DMG
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.dmg
+          files: dist/a2all-macos-universal.dmg
           generate_release_notes: true
           draft: false

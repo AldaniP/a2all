@@ -68,7 +68,7 @@ Never commit API keys or provider credentials.
 Prebuilt DMG images are produced by GitHub Actions for Intel and Apple Silicon:
 
 1. Open a tagged release or the Actions workflow output.
-2. Download `a2all-macos-arm64.dmg` or `a2all-macos-x86_64.dmg`.
+2. Download `a2all-macos-universal.dmg`.
 3. Open the DMG and drag **a2all** into **Applications**.
 4. Launch a2all and open **Settings**.
 5. Enter the provider API key, base URL, and model.
