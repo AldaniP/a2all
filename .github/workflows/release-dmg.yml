@@ -11,31 +11,25 @@ permissions:
 
 jobs:
   build-dmg:
-    name: Build Universal macOS DMG
+    name: Build macOS x86_64 DMG
     runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Add Rust targets
-        run: |
-          rustup target add x86_64-apple-darwin
-          rustup target add aarch64-apple-darwin
-
-      - name: Build Universal app and DMG
+      - name: Add Rust target
+        run: rustup target add x86_64-apple-darwin
+      - name: Build DMG
         env:
-          RUST_TARGET: universal2-apple-darwin
+          RUST_TARGET: x86_64-apple-darwin
           SWIFT_TARGET: x86_64-apple-macosx13.0
-          DMG_ARCH: universal
+          DMG_ARCH: x86_64
         run: ./scripts/build_macos.sh
-
       - name: Upload release DMG
         uses: actions/upload-artifact@v4
         with:
-          name: a2all-macos-universal
-          path: dist/a2all-macos-universal.dmg
+          name: a2all-macos-x86_64
+          path: dist/a2all-macos-x86_64.dmg
 
   publish:
     name: Publish GitHub release
@@ -44,12 +38,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: a2all-macos-universal
+          name: a2all-macos-x86_64
           path: dist
-
       - name: Publish DMG
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/a2all-macos-universal.dmg
+          files: dist/a2all-macos-x86_64.dmg
           generate_release_notes: true
           draft: false
