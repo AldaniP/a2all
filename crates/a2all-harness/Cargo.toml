@@ -1,0 +1,12 @@
+[package]
+name = "a2all-harness"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+a2all-core = { path = "../a2all-core" }
+thiserror = "2.0"
+async-trait = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1.43", features = ["macros", "rt"] }

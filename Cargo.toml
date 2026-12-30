@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "crates/a2all-core",
+    "crates/a2all-harness",
+    "crates/a2all-engine",
+]
+resolver = "2"
