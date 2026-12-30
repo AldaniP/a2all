@@ -2,9 +2,11 @@ use a2all_core::{Error, Message, Result};
 
 pub mod acp;
 pub mod claude_code;
+pub mod openai_compatible;
 
 pub use acp::{AcpConfig, AcpDriver};
 pub use claude_code::{parse_stream_json, ClaudeCodeConfig, ClaudeCodeDriver};
+pub use openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleDriver};
 
 /// The universal Harness abstraction: one trait over all agent drivers.
 #[async_trait::async_trait]

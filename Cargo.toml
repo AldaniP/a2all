@@ -6,5 +6,6 @@ members = [
     "crates/a2all-rpc",
     "crates/a2all-engine",
     "crates/a2all-plugin",
+    "crates/a2all-gui",
 ]
 resolver = "2"

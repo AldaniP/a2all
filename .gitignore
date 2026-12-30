@@ -1,4 +1,56 @@
-/target
+# Rust build artifacts
+/target/
+**/target/
+Cargo.lock.bak
+
+# SQLite / runtime state
 *.db
-a2all-db
-a2all-engine.sock
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sock
+*.pid
+/a2all-db
+/a2all-engine.sock
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials.json
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.app/
+
+# Swift/Xcode
+DerivedData/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs and crash reports
+*.log
+logs/
+crash-reports/
+
+# OS and temporary files
+Thumbs.db
+Desktop.ini
+*.tmp
+*.temp

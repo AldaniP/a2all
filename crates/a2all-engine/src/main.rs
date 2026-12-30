@@ -2,6 +2,7 @@
 
 use a2all_doc::DocStore;
 use a2all_engine::{Engine, RpcService};
+use a2all_harness::OpenAiCompatibleConfig;
 use a2all_rpc::{default_socket_path, serve};
 use std::path::Path;
 
@@ -33,6 +34,22 @@ fn parse_args() -> Args {
     args
 }
 
+fn freellmapi_key_from_app() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let path = Path::new(&home)
+        .join("Library/Application Support/FreeLLMAPI/freeapi.db");
+    if !path.exists() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open(path).ok()?;
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = 'unified_api_key'",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+}
+
 fn open_store(db: &Option<String>) -> DocStore {
     match db {
         Some(path) => DocStore::open(Path::new(path)).expect("open store"),
@@ -44,7 +61,20 @@ fn open_store(db: &Option<String>) -> DocStore {
 async fn main() {
     let args = parse_args();
     let store = open_store(&args.db);
-    let engine = Engine::new(store).with_mock("engine-mock");
+    let mut engine = Engine::new(store);
+    let api_key = std::env::var("FREELLMAPI_API_KEY").ok()
+        .or_else(freellmapi_key_from_app);
+    if let Some(api_key) = api_key {
+        let base_url = std::env::var("FREELLMAPI_BASE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:31415/v1".to_string());
+        let model = std::env::var("FREELLMAPI_MODEL")
+            .unwrap_or_else(|_| "auto".to_string());
+        engine = engine.with_openai_compatible(
+            "freellmapi",
+            OpenAiCompatibleConfig::new(base_url, api_key, model),
+        );
+    }
+    engine = engine.with_mock("engine-mock");
 
     if args.serve {
         run_server(engine).await;

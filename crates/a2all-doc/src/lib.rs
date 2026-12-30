@@ -115,6 +115,17 @@ impl DocStore {
         .map_err(|e| Error::Harness(e.to_string()))
     }
 
+    /// Delete a session and all of its persisted messages.
+    pub fn delete_session(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM messages WHERE session_id = ?1", params![id])
+            .map_err(|e| Error::Harness(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+            .map_err(|e| Error::Harness(e.to_string()))?;
+        Ok(deleted == 1)
+    }
+
     /// Append a message to a session; returns the assigned sequence number.
     pub fn append_message(&self, session_id: i64, msg: &Message) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
@@ -204,5 +215,25 @@ mod tests {
     fn get_missing_session_is_none() {
         let store = DocStore::in_memory().expect("open");
         assert!(store.get_session(999).expect("get").is_none());
+    }
+
+    #[test]
+    fn delete_session_removes_messages() {
+        let store = DocStore::in_memory().expect("open");
+        let id = store.create_session("s", "mock").expect("create");
+        store
+            .append_message(
+                id,
+                &Message {
+                    role: "user".into(),
+                    content: "hi".into(),
+                },
+            )
+            .expect("append");
+
+        assert!(store.delete_session(id).expect("delete"));
+        assert!(store.get_session(id).expect("get").is_none());
+        assert!(store.list_messages(id).expect("messages").is_empty());
+        assert!(!store.delete_session(id).expect("delete again"));
     }
 }

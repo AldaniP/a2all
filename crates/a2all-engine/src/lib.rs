@@ -5,6 +5,7 @@ use a2all_core::{Error as CoreError, Message, Result};
 use a2all_doc::DocStore;
 use a2all_harness::{
     AcpConfig, AcpDriver, ClaudeCodeConfig, ClaudeCodeDriver, Harness, MockHarness,
+    OpenAiCompatibleConfig, OpenAiCompatibleDriver,
 };
 use a2all_plugin::{Plugin, PluginContext, PluginRegistry};
 use a2all_rpc::{internal_error, invalid_params, method_not_found, RpcError, Service};
@@ -56,6 +57,15 @@ impl Engine {
     /// Register an ACP driver instance.
     pub fn with_acp(self, id: impl Into<String>, config: AcpConfig) -> Self {
         self.register(Box::new(AcpDriver::new(id, config)))
+    }
+
+    /// Register an OpenAI-compatible API harness.
+    pub fn with_openai_compatible(
+        self,
+        id: impl Into<String>,
+        config: OpenAiCompatibleConfig,
+    ) -> Self {
+        self.register(Box::new(OpenAiCompatibleDriver::new(id, config)))
     }
 
     pub fn store(&self) -> &DocStore {
@@ -201,6 +211,18 @@ impl Service for RpcService {
                 serde_json::to_value(messages)
                     .map_err(|e| internal_error(format!("serialize: {e}")))
             }
+            "session.delete" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| invalid_params("session.delete requires params.session_id"))?;
+                let deleted = self
+                    .engine
+                    .store()
+                    .delete_session(session_id)
+                    .map_err(|e| internal_error(e.to_string()))?;
+                Ok(serde_json::json!({ "deleted": deleted }))
+            }
             "run.turn" => {
                 let content = params
                     .get("content")
@@ -295,6 +317,35 @@ mod tests {
         assert_eq!(msgs.as_array().unwrap().len(), 2);
         assert_eq!(msgs[0]["role"], "user");
         assert_eq!(msgs[1]["role"], "assistant");
+    }
+
+    #[tokio::test]
+    async fn service_delete_session() {
+        let mut svc = test_service();
+        let params = serde_json::json!({ "title": "delete me" });
+        let created = svc
+            .on_request("session.create", &params)
+            .await
+            .expect("create");
+        let session_id = created["id"].as_i64().expect("session id");
+
+        let deleted = svc
+            .on_request(
+                "session.delete",
+                &serde_json::json!({ "session_id": session_id }),
+            )
+            .await
+            .expect("delete");
+        assert_eq!(deleted["deleted"], true);
+
+        let missing = svc
+            .on_request(
+                "session.delete",
+                &serde_json::json!({ "session_id": session_id }),
+            )
+            .await
+            .expect("delete missing");
+        assert_eq!(missing["deleted"], false);
     }
 
     #[tokio::test]
