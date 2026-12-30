@@ -1,0 +1,3 @@
+{
+  "install": "set -euo pipefail; if [ -f \"$HOME/.bashrc\" ]; then sed -i '/case \\$- in/,/esac/d' \"$HOME/.bashrc\" 2>/dev/null || true; for d in /opt/cargo/bin /opt/nvm/current/bin \"$HOME/.cargo/bin\" \"$HOME/.local/bin\"; do if [ -d \"$d\" ]; then line=\"export PATH=\\\"$d:\\$PATH\\\"\"; grep -qxF \"$line\" \"$HOME/.bashrc\" || echo \"$line\" >> \"$HOME/.bashrc\"; fi; done; fi; if ! command -v ast-grep >/dev/null 2>&1; then if command -v npm >/dev/null 2>&1; then npm install -g --no-audit --no-fund @ast-grep/cli; else cargo install --locked ast-grep; fi; fi; cargo build --workspace"
+}
