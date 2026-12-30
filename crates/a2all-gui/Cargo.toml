@@ -9,13 +9,13 @@ path = "src/main.rs"
 
 [dependencies]
 a2all-core = { path = "../a2all-core" }
-a2all-doc = { path = "../a2all-doc" }
-a2all-engine = { path = "../a2all-engine" }
-a2all-harness = { path = "../a2all-harness" }
-a2all-plugin = { path = "../a2all-plugin" }
 a2all-rpc = { path = "../a2all-rpc" }
-axum = { version = "0.8", features = ["macros"] }
-tokio = { version = "1.43", features = ["full"] }
+axum = "0.8"
+futures-util = { version = "0.3", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+tokio = { version = "1.43", features = ["full"] }
+
+[dev-dependencies]
+async-trait = "0.1"

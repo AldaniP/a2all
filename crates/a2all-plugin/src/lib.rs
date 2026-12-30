@@ -51,6 +51,8 @@ pub trait Plugin: Send + Sync {
 
     /// Called after a turn completes.
     async fn on_after_run(&self, _ctx: &mut PluginContext, _response: &Message) {}
+    /// Called for each streaming turn event emitted while a turn is running.
+    async fn on_turn_event(&self, _ctx: &PluginContext, _event: &a2all_core::TurnEvent) {}
 }
 
 /// A registry of plugins, invoked in registration order.
@@ -88,6 +90,11 @@ impl PluginRegistry {
     pub async fn on_after_run(&self, ctx: &mut PluginContext, response: &Message) {
         for p in &self.plugins {
             p.on_after_run(ctx, response).await;
+        }
+    }
+    pub async fn on_turn_event(&self, ctx: &PluginContext, event: &a2all_core::TurnEvent) {
+        for p in &self.plugins {
+            p.on_turn_event(ctx, event).await;
         }
     }
 }
@@ -201,5 +208,51 @@ mod tests {
         assert!(entries[0].contains("session_create"));
         assert!(entries[1].contains("before_run"));
         assert!(entries[2].contains("after_run"));
+    }
+
+    struct EventRecorder {
+        id: &'static str,
+        order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Plugin for EventRecorder {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        async fn on_turn_event(&self, _ctx: &PluginContext, event: &a2all_core::TurnEvent) {
+            if let a2all_core::TurnEvent::Delta { text } = event {
+                self.order
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{text}", self.id));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_invokes_on_turn_event_in_order() {
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = PluginRegistry::new();
+        registry.register(Box::new(EventRecorder {
+            id: "first",
+            order: std::sync::Arc::clone(&order),
+        }));
+        registry.register(Box::new(EventRecorder {
+            id: "second",
+            order: std::sync::Arc::clone(&order),
+        }));
+
+        let ctx = PluginContext::new();
+        let event = a2all_core::TurnEvent::Delta {
+            text: "chunk".into(),
+        };
+        registry.on_turn_event(&ctx, &event).await;
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["first:chunk".to_string(), "second:chunk".to_string()]
+        );
     }
 }

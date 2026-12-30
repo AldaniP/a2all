@@ -3,13 +3,30 @@
 This crate defines the universal `Harness` trait and all agent drivers.
 
 ## Responsibilities
-- Provide the single `Harness` abstraction over native and ACP-compliant agents.
-- Declare honest capabilities; never emulate a missing capability.
+- Provide the single `Harness` abstraction over native, subprocess, and HTTP-compatible agents.
+- Declare honest capabilities (`run`, `stream`, `cancel`, `tools`, `model_controls`, `steer`); never emulate a missing capability.
 - Keep each driver isolated behind the trait so the engine reads capabilities, not driver names.
+- Stream structured `a2all_core::TurnEvent`s via `Harness::run_stream` and honor cooperative cancellation (`watch::Receiver<bool>`).
+
+## Core API (`src/lib.rs`)
+- `Harness` trait:
+  - `id(&self) -> &str`, `name(&self) -> &str`
+  - `capabilities(&self) -> Result<Vec<HarnessCapability>>`
+  - `run(&self, prompt: Message) -> Result<Message>`
+  - `run_stream(&self, ctx: RunContext) -> Result<TurnOutput>` (default emits `Progress`, delegates to `run`, emits `Delta` + `Completed`)
+  - `cancel(&self, _turn_id: &str) -> Result<()>`
+  - `steer(&self, prompt: Message) -> Result<()>` (default returns an error; never emulated)
+  - `health(&self) -> ProviderHealth` (default returns `HealthStatus::Healthy`)
+  - `default_model(&self) -> Option<String>`
+  - `fetch_models(&self) -> Result<Vec<String>>`
+- `RunContext` (`turn_id`, `session_id`, `prompt`, `history`, `options`, `events`, `cancel`) and `TurnOutput` (`message`, `usage`, `cancelled`).
+- Helpers:
+  - `format_prompt_with_attachments(prompt, attachments)` — appends attachment headers/fenced contents (with safe dynamic backtick fences), returning `prompt` unchanged when empty.
+  - `find_executable(cmd)` — resolves explicit paths or searches `PATH` for an executable file (`mode & 0o111 != 0` on Unix).
 
 ## Drivers
-- `MockHarness`: deterministic in-memory driver for tests and offline mode.
-- `ClaudeCodeDriver`: shells out to the `claude` CLI (`-p <prompt>
-  --output-format stream-json`) and parses the NDJSON stream. Use
-  `parse_stream_json` for the pure parsing logic. `ClaudeCodeConfig`
-  controls binary path, cwd, model, and extra args.
+- `MockHarness` (`run`, `stream`, `cancel`, `tools`; `steer: false`): deterministic in-memory driver for tests and offline mode. `run_stream` streams word-by-word `Delta`s, honors `cancel`, estimates `Usage`, and emits sample `ToolCall`, `ToolResult`, `Command`, and `Diff` events when the prompt contains `/tools` or `/demo`.
+- `SteerableMockHarness` (`run`, `stream`, `cancel`, `steer: true`): in-memory driver with an active turn steer channel (`tokio::sync::Mutex<Option<mpsc::UnboundedSender<Message>>>`). Mid-turn `steer()` calls emit `TurnEvent::Steered` and incorporate the steered instruction into the streamed output.
+- `ClaudeCodeDriver` (`run`, `stream`, `cancel`, `tools`, `model_controls`; `steer: false`): shells out to the `claude` CLI with `-p <prompt> --output-format stream-json --verbose`, supporting `--model` and `--append-system-prompt` via `build_args_with_options`. `parse_stream_event` maps `stream_event`/`content_block_delta`, `assistant` (text/thinking/tool_use + `Bash`->`Command`, `Edit`/`Write`/`MultiEdit`->`Diff`), `user` (`tool_result`), `system`, and `result` (`usage` summing `input_tokens` + cache tokens) into `TurnEvent`s. `run_stream` avoids duplicating deltas across `content_block_delta`, `assistant`, and `result`, and kills/reaps the subprocess on cancel. `parse_stream_json` is preserved for non-streaming callers. `health()` checks `find_executable(&self.config.binary)`.
+- `AcpDriver` (`run`, `stream`, `cancel`, `tools`; `steer: false`): speaks newline-delimited JSON-RPC 2.0 ACP (`initialize` -> `session/new` -> `session/prompt`) over subprocess stdio. `drive_session_stream` emits live `Delta` (`agent_message_chunk`), `Thinking` (`agent_thought_chunk`), `ToolCall`/`Command`/`Diff` (`tool_call`), `ToolResult`/`Progress` (`tool_call_update`/`plan`), and sends `session/cancel` before cleanup on cancel. `drive_session` delegates to `drive_session_stream`. `health()` checks `find_executable(&self.config.command)`.
+- `OpenAiCompatibleDriver` (`run`, `stream`, `cancel`, `tools`, `model_controls`; `steer: false`): HTTP driver for OpenAI-compatible gateways (`{base_url}/chat/completions`, `{base_url}/models`). `OpenAiCompatibleConfig` holds `base_url`, `api_key`, `model`, `temperature`, `max_tokens`, and `system_prompt` (`new(base_url, api_key, model)` sets optional fields to `None`). `build_messages` formats system prompt, prior `history`, and current `prompt` with attachments. `run_stream` sends `stream: true` with `stream_options.include_usage = true`, parses chunk-buffered SSE (handling UTF-8 splits, `delta.content`, `delta.reasoning_content`, indexed `delta.tool_calls`, `usage`, and `[DONE]`) with a non-SSE `application/json` fallback, and stops promptly on cancel. `fetch_models()` queries `GET /models`, and `health()` validates API key presence and probes `GET /models` with a 5s timeout.

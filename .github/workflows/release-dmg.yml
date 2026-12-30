@@ -5,45 +5,272 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional release tag (e.g. v1.1.0) to publish assets to
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-dmg:
-    name: Build macOS arm64 DMG
+    name: Build macOS ${{ matrix.arch }} DMG
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+            swift_target: arm64-apple-macosx13.0
+            rust_targets: aarch64-apple-darwin
+          - arch: x86_64
+            rust_target: x86_64-apple-darwin
+            swift_target: x86_64-apple-macosx13.0
+            rust_targets: x86_64-apple-darwin
+          - arch: universal
+            rust_target: universal2-apple-darwin
+            swift_target: universal
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.0')"
+          fi
+          VERSION="${TAG#v}"
+          VERSION="${VERSION#V}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Prepare optional Apple signing & notarization
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+        run: |
+          if [[ -n "${APPLE_CERTIFICATE_P12_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/a2all-signing.keychain-db"
+            CERT_PATH="$RUNNER_TEMP/a2all-devid.p12"
+            KEYCHAIN_PASS="$(openssl rand -base64 24)"
+            echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+            echo "A2ALL_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+            echo "A2ALL_CERT_PATH=${CERT_PATH}" >> "$GITHUB_ENV"
+            echo "==> Imported Developer ID certificate into temporary keychain"
+          else
+            echo "warning: Apple signing certificate secrets not configured; falling back to ad-hoc signing"
+          fi
+
+          if [[ -n "${APPLE_NOTARY_KEY_BASE64:-}" ]]; then
+            NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+            echo "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
+            chmod 600 "$NOTARY_KEY_PATH"
+            echo "APPLE_NOTARY_KEY_PATH=${NOTARY_KEY_PATH}" >> "$GITHUB_ENV"
+            echo "==> Prepared App Store Connect notarization key"
+          fi
+      - name: Build DMG (${{ matrix.arch }})
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          SWIFT_TARGET: ${{ matrix.swift_target }}
+          DMG_ARCH: ${{ matrix.arch }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          UPDATE_REPO: ${{ github.repository }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: ./scripts/build_macos.sh
+      - name: Cleanup temporary signing credentials
+        if: always()
+        run: |
+          if [[ -n "${A2ALL_KEYCHAIN_PATH:-}" && -f "${A2ALL_KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "$A2ALL_KEYCHAIN_PATH" || true
+          fi
+          rm -f "${A2ALL_CERT_PATH:-}" "${APPLE_NOTARY_KEY_PATH:-}"
+      - name: Upload release DMG (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2all-macos-${{ matrix.arch }}
+          path: |
+            dist/a2all-macos-${{ matrix.arch }}.dmg
+            dist/a2all-macos-${{ matrix.arch }}.dmg.sha256
+
+  build-linux:
+    name: Build Linux x86_64 binaries
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Add Rust target
-        run: rustup target add aarch64-apple-darwin
-      - name: Build DMG
-        env:
-          RUST_TARGET: aarch64-apple-darwin
-          SWIFT_TARGET: arm64-apple-macosx13.0
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-          DMG_ARCH: arm64
-        run: ./scripts/build_macos.sh
-      - name: Upload release DMG
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release -p a2all-engine -p a2all-gui --bins
+      - name: Package tarball and SHA-256 checksum
+        run: |
+          mkdir -p dist
+          tar -C target/release -czf dist/a2all-linux-x86_64.tar.gz a2all-engine a2all-gui a2all-cli
+          (cd dist && sha256sum a2all-linux-x86_64.tar.gz > a2all-linux-x86_64.tar.gz.sha256)
+      - name: Upload Linux release tarball
         uses: actions/upload-artifact@v4
         with:
-          name: a2all-macos-arm64
-          path: dist/a2all-macos-arm64.dmg
+          name: a2all-linux-x86_64
+          path: |
+            dist/a2all-linux-x86_64.tar.gz
+            dist/a2all-linux-x86_64.tar.gz.sha256
 
   publish:
     name: Publish GitHub release
-    needs: build-dmg
+    needs: [build-dmg, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: a2all-macos-arm64
+          pattern: a2all-macos-*
+          merge-multiple: true
           path: dist
-      - name: Publish DMG
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: a2all-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+            SHOULD_PUBLISH="true"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+            SHOULD_PUBLISH="true"
+          else
+            TAG="dev-${GITHUB_RUN_NUMBER}"
+            SHOULD_PUBLISH="false"
+          fi
+          VERSION="${TAG#v}"
+          VERSION="${VERSION#V}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+      - name: Generate SHA256SUMS.txt and latest.json
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+
+          dist_dir = "dist"
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["RELEASE_VERSION"]
+          repo = os.environ["REPO"]
+          release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+
+          checksum_lines = []
+          assets = {}
+          expected_assets = [
+              ("arm64", "a2all-macos-arm64.dmg"),
+              ("x86_64", "a2all-macos-x86_64.dmg"),
+              ("universal", "a2all-macos-universal.dmg"),
+              ("linux_x86_64", "a2all-linux-x86_64.tar.gz"),
+          ]
+          for key, filename in expected_assets:
+              asset_path = os.path.join(dist_dir, filename)
+              sha_path = asset_path + ".sha256"
+              if not os.path.isfile(asset_path):
+                  raise SystemExit(f"missing expected release asset: {asset_path}")
+              if os.path.isfile(sha_path):
+                  sha = open(sha_path, "r", encoding="utf-8").read().strip().split()[0]
+              else:
+                  h = hashlib.sha256()
+                  with open(asset_path, "rb") as f:
+                      for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                          h.update(chunk)
+                  sha = h.hexdigest()
+              size_bytes = os.path.getsize(asset_path)
+              checksum_lines.append(f"{sha}  {filename}")
+              assets[key] = {
+                  "filename": filename,
+                  "size_bytes": size_bytes,
+                  "sha256": sha,
+                  "download_url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+              }
+
+          with open(os.path.join(dist_dir, "SHA256SUMS.txt"), "w", encoding="utf-8") as f:
+              f.write("\n".join(checksum_lines) + "\n")
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": release_url,
+              "assets": assets,
+          }
+          with open(os.path.join(dist_dir, "latest.json"), "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          print("Generated SHA256SUMS.txt and latest.json:")
+          print("\n".join(checksum_lines))
+          PY
+      - name: Upload checksums and manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifests
+          path: |
+            dist/SHA256SUMS.txt
+            dist/latest.json
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/a2all-macos-arm64.dmg
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: |
+            dist/a2all-macos-arm64.dmg
+            dist/a2all-macos-arm64.dmg.sha256
+            dist/a2all-macos-x86_64.dmg
+            dist/a2all-macos-x86_64.dmg.sha256
+            dist/a2all-macos-universal.dmg
+            dist/a2all-macos-universal.dmg.sha256
+            dist/a2all-linux-x86_64.tar.gz
+            dist/a2all-linux-x86_64.tar.gz.sha256
+            dist/SHA256SUMS.txt
+            dist/latest.json
           generate_release_notes: true
           draft: false

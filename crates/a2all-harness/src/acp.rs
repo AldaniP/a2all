@@ -15,7 +15,9 @@
 //! over any read/write line stream, which makes it testable via a real
 //! subprocess speaking ACP (e.g. a Python implementation).
 
-use a2all_core::{Error, HarnessCapability, Message, Result};
+use a2all_core::{
+    Error, HarnessCapability, HealthStatus, Message, ProviderHealth, Result, TurnEvent,
+};
 use a2all_rpc::RpcError;
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -23,9 +25,13 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error as ThisError;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
 
-use crate::Harness;
+use crate::{
+    find_executable, format_prompt_with_attachments, wait_cancelled, Harness, RunContext,
+    TurnOutput,
+};
 
 /// Errors that can occur while driving an ACP session.
 #[derive(Debug, ThisError)]
@@ -38,6 +44,8 @@ pub enum AcpError {
     Closed,
     #[error("agent timed out")]
     Timeout,
+    #[error("session cancelled")]
+    Cancelled,
     #[error("malformed agent message: {0}")]
     Malformed(String),
 }
@@ -123,6 +131,297 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AcpClient<R, W> {
             // A response to a different (outstanding) id: ignore.
         }
     }
+    /// Send a request and wait for its response, invoking `on_notification`
+    /// live for every interleaved notification and honoring `cancel`.
+    pub async fn request_stream<F>(
+        &mut self,
+        method: &str,
+        params: Value,
+        cancel: &mut watch::Receiver<bool>,
+        mut on_notification: F,
+    ) -> std::result::Result<Value, AcpError>
+    where
+        F: FnMut(&AcpNotification),
+    {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let line = format!("{req}\n");
+        self.writer.write_all(line.as_bytes()).await?;
+        self.writer.flush().await?;
+
+        loop {
+            let mut buf = String::new();
+            let read_res = tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel) => {
+                    return Err(AcpError::Cancelled);
+                }
+                res = self.reader.read_line(&mut buf) => res,
+            };
+            let n = read_res?;
+            if n == 0 {
+                return Err(AcpError::Closed);
+            }
+            let line = buf.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let value: Value =
+                serde_json::from_str(line).map_err(|e| AcpError::Malformed(e.to_string()))?;
+            if value.get("method").is_some() {
+                let notif: AcpNotification = serde_json::from_value(value.clone())
+                    .map_err(|e| AcpError::Malformed(format!("bad notification: {e}")))?;
+                on_notification(&notif);
+                self.notifications.push(notif);
+                continue;
+            }
+            if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                if let Some(err) = value.get("error") {
+                    let rpc_err: RpcError = serde_json::from_value(err.clone())
+                        .map_err(|e| AcpError::Malformed(format!("bad error object: {e}")))?;
+                    return Err(AcpError::Rpc(rpc_err));
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+
+    /// Send a best-effort `session/cancel` JSON-RPC notification.
+    pub async fn send_cancel(&mut self, session_id: &str) {
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session_id },
+        });
+        let line = format!("{notif}\n");
+        let _ = self.writer.write_all(line.as_bytes()).await;
+        let _ = self.writer.flush().await;
+    }
+}
+
+/// Convert an ACP `session/update` notification `params` object into [`TurnEvent`]s.
+pub fn parse_acp_update(params: &Value) -> Vec<TurnEvent> {
+    let mut events = Vec::new();
+    let Some(update) = params.get("update") else {
+        return events;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "agent_message_chunk" => {
+            for text in extract_acp_text(update.get("content")) {
+                if !text.is_empty() {
+                    events.push(TurnEvent::Delta { text });
+                }
+            }
+        }
+        "agent_thought_chunk" => {
+            for text in extract_acp_text(update.get("content")) {
+                if !text.is_empty() {
+                    events.push(TurnEvent::Thinking { text });
+                }
+            }
+        }
+        "tool_call" => {
+            let id = update
+                .get("toolCallId")
+                .or_else(|| update.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let input = update
+                .get("rawInput")
+                .or_else(|| update.get("input"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            events.push(TurnEvent::ToolCall {
+                id,
+                name: name.clone(),
+                input: input.clone(),
+            });
+            if update.get("kind").and_then(Value::as_str) == Some("execute") {
+                let command = input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or(name);
+                let status = update
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("running")
+                    .to_string();
+                events.push(TurnEvent::Command {
+                    command,
+                    status,
+                    output: None,
+                });
+            }
+            push_acp_diff_blocks(update.get("content"), &mut events);
+        }
+        "tool_call_update" => {
+            let id = update
+                .get("toolCallId")
+                .or_else(|| update.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("updated");
+            let is_error = matches!(status, "failed" | "error");
+            let output = extract_acp_tool_output(update);
+            push_acp_diff_blocks(update.get("content"), &mut events);
+            if update.get("kind").and_then(Value::as_str) == Some("execute") {
+                let command = update
+                    .pointer("/rawInput/command")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| name.clone());
+                events.push(TurnEvent::Command {
+                    command,
+                    status: status.to_string(),
+                    output: (!output.is_empty()).then(|| output.clone()),
+                });
+            }
+            if !output.is_empty() || matches!(status, "completed" | "failed" | "error") {
+                events.push(TurnEvent::ToolResult {
+                    id,
+                    name,
+                    output,
+                    is_error,
+                });
+            } else {
+                events.push(TurnEvent::Progress {
+                    stage: "tool".into(),
+                    detail: format!("{name}: {status}"),
+                });
+            }
+        }
+        "plan" => {
+            let detail = match update.get("entries").and_then(Value::as_array) {
+                Some(entries) if !entries.is_empty() => {
+                    let active = entries
+                        .iter()
+                        .find(|e| e.get("status").and_then(Value::as_str) == Some("in_progress"))
+                        .or_else(|| entries.first())
+                        .and_then(|e| e.get("content").and_then(Value::as_str))
+                        .unwrap_or("Updating plan");
+                    format!("{active} ({} step(s))", entries.len())
+                }
+                _ => "Plan updated".into(),
+            };
+            events.push(TurnEvent::Progress {
+                stage: "plan".into(),
+                detail,
+            });
+        }
+        _ => {}
+    }
+    events
+}
+
+fn extract_acp_text(content: Option<&Value>) -> Vec<String> {
+    match content {
+        Some(Value::Object(obj)) => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.pointer("/content/text").and_then(Value::as_str))
+                    .map(str::to_string)
+            })
+            .collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn extract_acp_tool_output(update: &Value) -> String {
+    if let Some(raw) = update.get("rawOutput") {
+        if let Some(s) = raw.as_str() {
+            return s.to_string();
+        }
+        if !raw.is_null() {
+            return raw.to_string();
+        }
+    }
+    let texts = extract_acp_text(update.get("content"));
+    texts.join("\n")
+}
+
+fn push_acp_diff_blocks(content: Option<&Value>, events: &mut Vec<TurnEvent>) {
+    let Some(items) = content.and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("diff") {
+            continue;
+        }
+        let path = item
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let diff = if let Some(d) = item.get("diff").and_then(Value::as_str) {
+            d.to_string()
+        } else {
+            let old = item.get("oldText").and_then(Value::as_str).unwrap_or("");
+            let new = item.get("newText").and_then(Value::as_str).unwrap_or("");
+            let mut buf = format!(
+                "@@ -1,{} +1,{} @@\n",
+                if old.is_empty() {
+                    0
+                } else {
+                    old.lines().count()
+                },
+                if new.is_empty() {
+                    0
+                } else {
+                    new.lines().count()
+                }
+            );
+            for line in old.lines() {
+                buf.push('-');
+                buf.push_str(line);
+                buf.push('\n');
+            }
+            for line in new.lines() {
+                buf.push('+');
+                buf.push_str(line);
+                buf.push('\n');
+            }
+            buf
+        };
+        if !diff.is_empty() {
+            events.push(TurnEvent::Diff { path, diff });
+        }
+    }
 }
 
 /// Drive a single ACP turn over any read/write line transport.
@@ -140,80 +439,156 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let out = drive_session_stream(reader, writer, prompt, cwd, &tx, cancel_rx).await?;
+    Ok(out.message)
+}
+
+/// Drive a single ACP turn while emitting [`TurnEvent`]s live and honoring `cancel`.
+pub async fn drive_session_stream<R, W>(
+    reader: BufReader<R>,
+    writer: W,
+    prompt: &str,
+    cwd: Option<&std::path::Path>,
+    events: &mpsc::UnboundedSender<TurnEvent>,
+    mut cancel: watch::Receiver<bool>,
+) -> std::result::Result<TurnOutput, AcpError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut client = AcpClient::new(reader, writer);
 
     // 1. Handshake.
-    client
-        .request(
+    match client
+        .request_stream(
             "initialize",
             json!({
                 "protocolVersion": 1,
                 "clientCapabilities": {}
             }),
+            &mut cancel,
+            |_| {},
         )
-        .await?;
+        .await
+    {
+        Ok(_) => {}
+        Err(AcpError::Cancelled) => {
+            let _ = events.send(TurnEvent::Cancelled {
+                reason: "cancelled by user".into(),
+            });
+            return Ok(TurnOutput {
+                message: Message {
+                    role: "assistant".into(),
+                    content: String::new(),
+                },
+                usage: None,
+                cancelled: true,
+            });
+        }
+        Err(e) => return Err(e),
+    }
 
     // 2. Open a session.
-    let new = client
-        .request(
+    let new = match client
+        .request_stream(
             "session/new",
             json!({
                 "cwd": cwd.map(|p| p.to_string_lossy()),
                 "mcpServers": []
             }),
+            &mut cancel,
+            |_| {},
         )
-        .await?;
+        .await
+    {
+        Ok(v) => v,
+        Err(AcpError::Cancelled) => {
+            let _ = events.send(TurnEvent::Cancelled {
+                reason: "cancelled by user".into(),
+            });
+            return Ok(TurnOutput {
+                message: Message {
+                    role: "assistant".into(),
+                    content: String::new(),
+                },
+                usage: None,
+                cancelled: true,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let session_id = new
         .get("sessionId")
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| AcpError::Malformed("session/new returned no sessionId".into()))?;
 
-    // 3. Prompt.
-    client
-        .request(
+    let _ = events.send(TurnEvent::Progress {
+        stage: "session".into(),
+        detail: format!("ACP session {session_id} started"),
+    });
+
+    // 3. Prompt while streaming session/update notifications live.
+    let mut accumulated = String::new();
+    let prompt_res = client
+        .request_stream(
             "session/prompt",
             json!({
                 "sessionId": session_id,
                 "content": [{ "type": "text", "text": prompt }]
             }),
+            &mut cancel,
+            |notif| {
+                if notif.method != "session/update" {
+                    return;
+                }
+                let Some(params) = &notif.params else {
+                    return;
+                };
+                for ev in parse_acp_update(params) {
+                    if let TurnEvent::Delta { ref text } = ev {
+                        accumulated.push_str(text);
+                    }
+                    let _ = events.send(ev);
+                }
+            },
         )
-        .await?;
+        .await;
 
-    // 4. Accumulate assistant text from session/update chunks.
-    let mut text = String::new();
-    for notif in &client.notifications {
-        if notif.method != "session/update" {
-            continue;
+    match prompt_res {
+        Ok(_) => {}
+        Err(AcpError::Cancelled) => {
+            client.send_cancel(&session_id).await;
+            let _ = events.send(TurnEvent::Cancelled {
+                reason: "cancelled by user".into(),
+            });
+            return Ok(TurnOutput {
+                message: Message {
+                    role: "assistant".into(),
+                    content: accumulated,
+                },
+                usage: None,
+                cancelled: true,
+            });
         }
-        let params = match &notif.params {
-            Some(p) => p,
-            None => continue,
-        };
-        let update = match params.get("update") {
-            Some(u) => u,
-            None => continue,
-        };
-        if update.get("sessionUpdate").and_then(|v| v.as_str()) != Some("agent_message_chunk") {
-            continue;
-        }
-        if let Some(t) = update
-            .get("content")
-            .and_then(|c| c.get("text"))
-            .and_then(|t| t.as_str())
-        {
-            text.push_str(t);
-        }
+        Err(e) => return Err(e),
     }
 
-    if text.trim().is_empty() {
+    if accumulated.trim().is_empty() {
         return Err(AcpError::Malformed(
             "no agent_message_chunk content in session".into(),
         ));
     }
-    Ok(Message {
-        role: "assistant".into(),
-        content: text,
+
+    Ok(TurnOutput {
+        message: Message {
+            role: "assistant".into(),
+            content: accumulated,
+        },
+        usage: None,
+        cancelled: false,
     })
 }
 
@@ -280,6 +655,18 @@ impl Harness for AcpDriver {
                 supported: true,
             },
             HarnessCapability {
+                name: "stream".into(),
+                supported: true,
+            },
+            HarnessCapability {
+                name: "cancel".into(),
+                supported: true,
+            },
+            HarnessCapability {
+                name: "tools".into(),
+                supported: true,
+            },
+            HarnessCapability {
                 name: "steer".into(),
                 supported: false,
             },
@@ -328,6 +715,117 @@ impl Harness for AcpDriver {
 
         result.map_err(|e| Error::Harness(format!("acp session failed: {e}")))
     }
+
+    async fn run_stream(&self, ctx: RunContext) -> Result<TurnOutput> {
+        let prompt_text =
+            format_prompt_with_attachments(&ctx.prompt.content, &ctx.options.attachments);
+        let mut cmd = tokio::process::Command::new(&self.config.command);
+        cmd.args(&self.config.args);
+        if let Some(cwd) = &self.config.cwd {
+            cmd.current_dir(cwd);
+        }
+        for (k, v) in &self.config.env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::Harness(format!("spawn {}: {e}", self.config.command)))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Harness("failed to take child stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Harness("failed to take child stdout".into()))?;
+        let stderr_pipe = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stderr_pipe {
+                let _ = s.read_to_end(&mut buf).await;
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let reader = BufReader::new(stdout);
+        let session = drive_session_stream(
+            reader,
+            stdin,
+            &prompt_text,
+            self.config.cwd.as_deref(),
+            &ctx.events,
+            ctx.cancel,
+        );
+        let result = match self.config.timeout {
+            Some(d) => match tokio::time::timeout(d, session).await {
+                Ok(r) => r,
+                Err(_) => Err(AcpError::Timeout),
+            },
+            None => session.await,
+        };
+
+        // Give the agent a brief chance to observe `session/cancel` before killing.
+        if matches!(&result, Ok(out) if out.cancelled) {
+            let _ = tokio::time::timeout(Duration::from_millis(150), child.wait()).await;
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stderr = stderr_task.await.unwrap_or_default();
+
+        match result {
+            Ok(out) => {
+                if !out.cancelled {
+                    let _ = ctx.events.send(TurnEvent::Completed {
+                        message: out.message.clone(),
+                        usage: out.usage.clone(),
+                    });
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                let stderr_trimmed = stderr.trim();
+                if stderr_trimmed.is_empty() {
+                    Err(Error::Harness(format!("acp session failed: {e}")))
+                } else {
+                    Err(Error::Harness(format!(
+                        "acp session failed: {e} ({stderr_trimmed})"
+                    )))
+                }
+            }
+        }
+    }
+
+    async fn health(&self) -> ProviderHealth {
+        match find_executable(&self.config.command) {
+            Some(path) => ProviderHealth {
+                id: self.id.clone(),
+                name: self.name().into(),
+                status: HealthStatus::Healthy,
+                detail: format!("Found executable at {}", path.display()),
+                remediation: None,
+                latency_ms: None,
+                model: self.default_model(),
+            },
+            None => ProviderHealth {
+                id: self.id.clone(),
+                name: self.name().into(),
+                status: HealthStatus::Unavailable,
+                detail: format!("Executable '{}' not found", self.config.command),
+                remediation: Some(
+                    "Install an ACP-compatible agent binary or set the command in Harnesses."
+                        .into(),
+                ),
+                latency_ms: None,
+                model: self.default_model(),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -339,6 +837,9 @@ mod tests {
         let driver = AcpDriver::new("acp", AcpConfig::default());
         let caps = driver.capabilities().await.expect("caps");
         assert!(caps.iter().any(|c| c.name == "run" && c.supported));
+        assert!(caps.iter().any(|c| c.name == "stream" && c.supported));
+        assert!(caps.iter().any(|c| c.name == "cancel" && c.supported));
+        assert!(caps.iter().any(|c| c.name == "tools" && c.supported));
         assert!(caps.iter().any(|c| c.name == "steer" && !c.supported));
     }
 
@@ -349,6 +850,14 @@ mod tests {
             ..AcpConfig::default()
         };
         let driver = AcpDriver::new("acp", config);
+        let health = driver.health().await;
+        assert_eq!(health.status, HealthStatus::Unavailable);
+        assert!(health
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("ACP-compatible"));
+
         let out = driver
             .run(Message {
                 role: "user".into(),
@@ -362,11 +871,73 @@ mod tests {
     /// A real end-to-end check through a spawned process that speaks a
     /// minimal ACP dialect, proving the stdio adapter works.
     const PY_MOCK_AGENT: &str = r#"
-import json, sys
+import json, sys, os, threading, time
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+
+cancel_file = os.environ.get("A2ALL_CANCEL_MARKER")
+cancelled = threading.Event()
+
+def handle_prompt(rid, text):
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "py-1",
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "thinking..."},
+            },
+        },
+    })
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "py-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "title": "Run tests",
+                "kind": "execute",
+                "rawInput": {"command": "echo hi"},
+                "content": [{"type": "diff", "path": "a.rs", "oldText": "x", "newText": "y"}],
+            },
+        },
+    })
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "py-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "title": "Run tests",
+                "kind": "execute",
+                "status": "completed",
+                "rawOutput": "hi",
+            },
+        },
+    })
+    for chunk in ("acp says: ", text):
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "py-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": chunk},
+                },
+            },
+        })
+        if text == "WAIT":
+            cancelled.wait(timeout=5.0)
+            return
+    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
 
 for raw in sys.stdin:
     raw = raw.strip()
@@ -384,19 +955,17 @@ for raw in sys.stdin:
         for block in req["params"].get("content", []):
             if block.get("type") == "text":
                 text = block.get("text", "")
-        for chunk in ("acp says: ", text):
-            send({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "py-1",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": chunk},
-                    },
-                },
-            })
-        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        if text == "WAIT":
+            t = threading.Thread(target=handle_prompt, args=(rid, text), daemon=True)
+            t.start()
+        else:
+            handle_prompt(rid, text)
+    elif method == "session/cancel":
+        if cancel_file:
+            with open(cancel_file, "w") as f:
+                f.write(req.get("params", {}).get("sessionId", ""))
+        cancelled.set()
+        break
     else:
         send({
             "jsonrpc": "2.0",
@@ -435,6 +1004,122 @@ for raw in sys.stdin:
             .await
             .expect("run via process adapter");
         assert_eq!(msg.content, "acp says: ping");
-        let _ = std::fs::remove_file(&script_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_driver_streams_tools_and_sends_session_cancel() {
+        let py = std::env::var("A2ALL_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+        if std::process::Command::new(&py)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("SKIP: {py} not available");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("a2all-acp-stream-mock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let script_path = dir.join("mock_acp_agent.py");
+        let cancel_marker = dir.join("cancelled.txt");
+        std::fs::write(&script_path, PY_MOCK_AGENT).expect("write script");
+
+        let driver = AcpDriver::new(
+            "py-stream",
+            AcpConfig {
+                command: py.clone(),
+                args: vec!["-u".into(), script_path.to_string_lossy().into()],
+                ..AcpConfig::default()
+            },
+        );
+        assert_eq!(driver.health().await.status, HealthStatus::Healthy);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let out = driver
+            .run_stream(RunContext {
+                turn_id: "t1".into(),
+                session_id: 1,
+                prompt: Message {
+                    role: "user".into(),
+                    content: "hello".into(),
+                },
+                history: Vec::new(),
+                options: a2all_core::TurnOptions::default(),
+                events: tx,
+                cancel: cancel_rx,
+            })
+            .await
+            .expect("stream run");
+        assert!(!out.cancelled);
+        assert_eq!(out.message.content, "acp says: hello");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::Thinking { text } if text == "thinking...")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::ToolCall { id, .. } if id == "tc-1")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::Command { command, .. } if command == "echo hi")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::Diff { path, .. } if path == "a.rs")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::ToolResult { id, output, .. } if id == "tc-1" && output == "hi")));
+
+        // Cancellation sends session/cancel notification to the agent.
+        let cancel_driver = AcpDriver::new(
+            "py-cancel",
+            AcpConfig {
+                command: py,
+                args: vec!["-u".into(), script_path.to_string_lossy().into()],
+                env: vec![(
+                    "A2ALL_CANCEL_MARKER".into(),
+                    cancel_marker.to_string_lossy().into(),
+                )],
+                ..AcpConfig::default()
+            },
+        );
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (cancel_tx2, cancel_rx2) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            cancel_driver
+                .run_stream(RunContext {
+                    turn_id: "t2".into(),
+                    session_id: 1,
+                    prompt: Message {
+                        role: "user".into(),
+                        content: "WAIT".into(),
+                    },
+                    history: Vec::new(),
+                    options: a2all_core::TurnOptions::default(),
+                    events: tx2,
+                    cancel: cancel_rx2,
+                })
+                .await
+        });
+        while let Some(ev) = rx2.recv().await {
+            if matches!(ev, TurnEvent::Delta { .. }) {
+                let _ = cancel_tx2.send(true);
+                break;
+            }
+        }
+        let cancelled_out = handle.await.expect("join").expect("ok");
+        assert!(cancelled_out.cancelled);
+        assert_eq!(
+            std::fs::read_to_string(&cancel_marker)
+                .unwrap_or_default()
+                .trim(),
+            "py-1"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

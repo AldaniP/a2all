@@ -16,31 +16,44 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo test --workspace
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Validate macOS build script syntax
+        run: bash -n scripts/build_macos.sh
+      - name: Smoke-test macOS icon generator
+        run: python3 scripts/generate_macos_icon.py --out /tmp/a2all-assets
 
   dmg-smoke:
-    name: Build macOS arm64 DMG
+    name: Build macOS universal DMG
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Add Rust target
-        run: rustup target add aarch64-apple-darwin
-      - name: Build DMG
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build and verify universal DMG
         env:
-          RUST_TARGET: aarch64-apple-darwin
-          SWIFT_TARGET: arm64-apple-macosx13.0
+          RUST_TARGET: universal2-apple-darwin
+          DMG_ARCH: universal
           MACOSX_DEPLOYMENT_TARGET: "13.0"
-          DMG_ARCH: arm64
+          BUILD_NUMBER: ${{ github.run_number }}
+          UPDATE_REPO: ${{ github.repository }}
         run: ./scripts/build_macos.sh
       - name: Upload DMG smoke artifact
         uses: actions/upload-artifact@v4
         with:
-          name: a2all-macos-arm64
-          path: dist/a2all-macos-arm64.dmg
+          name: a2all-macos-universal
+          path: |
+            dist/a2all-macos-universal.dmg
+            dist/a2all-macos-universal.dmg.sha256

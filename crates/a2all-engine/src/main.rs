@@ -1,10 +1,10 @@
-//! a2all-engine binary: drives a demo turn or serves the RPC daemon.
+//! a2all-engine binary: drives a demo turn or serves the concurrent RPC daemon.
 
 use a2all_doc::DocStore;
-use a2all_engine::{Engine, RpcService};
-use a2all_harness::OpenAiCompatibleConfig;
-use a2all_rpc::{default_socket_path, serve};
+use a2all_engine::{build_daemon_engine, Engine, RpcService};
+use a2all_rpc::{default_socket_path, serve_concurrent};
 use std::path::Path;
+use std::sync::Arc;
 
 struct Args {
     serve: bool,
@@ -34,35 +34,6 @@ fn parse_args() -> Args {
     args
 }
 
-fn freellmapi_provider_from_config() -> Option<(String, String, String)> {
-    let home = std::env::var("HOME").ok()?;
-    let path = Path::new(&home).join(".a2all/provider.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let api_key = v["api_key"].as_str()?.to_string();
-    let base_url = v["base_url"]
-        .as_str()
-        .unwrap_or("http://127.0.0.1:31415/v1")
-        .to_string();
-    let model = v["model"].as_str().unwrap_or("auto").to_string();
-    Some((api_key, base_url, model))
-}
-
-fn freellmapi_key_from_app() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let path = Path::new(&home).join("Library/Application Support/FreeLLMAPI/freeapi.db");
-    if !path.exists() {
-        return None;
-    }
-    let conn = rusqlite::Connection::open(path).ok()?;
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = 'unified_api_key'",
-        [],
-        |row| row.get::<_, String>(0),
-    )
-    .ok()
-}
-
 fn open_store(db: &Option<String>) -> DocStore {
     match db {
         Some(path) => DocStore::open(Path::new(path)).expect("open store"),
@@ -74,30 +45,7 @@ fn open_store(db: &Option<String>) -> DocStore {
 async fn main() {
     let args = parse_args();
     let store = open_store(&args.db);
-    let mut engine = Engine::new(store);
-    let provider_config = freellmapi_provider_from_config();
-    let api_key = provider_config
-        .as_ref()
-        .map(|v| v.0.clone())
-        .or_else(|| std::env::var("FREELLMAPI_API_KEY").ok())
-        .or_else(freellmapi_key_from_app);
-    if let Some(api_key) = api_key {
-        let base_url = provider_config
-            .as_ref()
-            .map(|v| v.1.clone())
-            .or_else(|| std::env::var("FREELLMAPI_BASE_URL").ok())
-            .unwrap_or_else(|| "http://127.0.0.1:31415/v1".to_string());
-        let model = provider_config
-            .as_ref()
-            .map(|v| v.2.clone())
-            .or_else(|| std::env::var("FREELLMAPI_MODEL").ok())
-            .unwrap_or_else(|| "auto".to_string());
-        engine = engine.with_openai_compatible(
-            "freellmapi",
-            OpenAiCompatibleConfig::new(base_url, api_key, model),
-        );
-    }
-    engine = engine.with_mock("engine-mock");
+    let engine = build_daemon_engine(store);
 
     if args.serve {
         run_server(engine).await;
@@ -132,7 +80,7 @@ async fn run_demo(engine: Engine) {
     }
 }
 
-/// Bind the Unix socket and serve the RPC service until shutdown.
+/// Bind the Unix socket (mode 0600 on Unix) and serve the concurrent RPC service.
 async fn run_server(engine: Engine) {
     let path = default_socket_path();
     if path.exists() {
@@ -142,9 +90,14 @@ async fn run_server(engine: Engine) {
         std::fs::create_dir_all(parent).expect("create socket directory");
     }
     let listener = tokio::net::UnixListener::bind(&path).expect("bind socket");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     println!("a2all engine listening on {}", path.display());
-    let mut service = RpcService::new(engine);
-    if let Err(err) = serve(listener, &mut service).await {
+    let service = Arc::new(RpcService::new(engine));
+    if let Err(err) = serve_concurrent(listener, service).await {
         eprintln!("serve error: {err}");
         std::process::exit(1);
     }
