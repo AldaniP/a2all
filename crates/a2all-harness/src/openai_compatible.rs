@@ -53,8 +53,14 @@ impl Harness for OpenAiCompatibleDriver {
 
     async fn capabilities(&self) -> Result<Vec<HarnessCapability>> {
         Ok(vec![
-            HarnessCapability { name: "run".into(), supported: true },
-            HarnessCapability { name: "steer".into(), supported: false },
+            HarnessCapability {
+                name: "run".into(),
+                supported: true,
+            },
+            HarnessCapability {
+                name: "steer".into(),
+                supported: false,
+            },
         ])
     }
 

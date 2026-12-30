@@ -63,6 +63,27 @@ Copy `.env.example` to `.env` and set provider values when launching the engine.
 
 Never commit API keys or provider credentials.
 
+## macOS DMG releases
+
+Prebuilt DMG images are produced by GitHub Actions for Intel and Apple Silicon:
+
+1. Open a tagged release or the Actions workflow output.
+2. Download `a2all-macos-arm64.dmg` or `a2all-macos-x86_64.dmg`.
+3. Open the DMG and drag **a2all** into **Applications**.
+4. Launch a2all and open **Settings**.
+5. Enter the provider API key, base URL, and model.
+
+The provider key is stored locally in `~/.a2all/provider.json`. It is never bundled into the DMG or committed to Git.
+
+Release tags:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The `Release macOS DMG` workflow builds both DMGs and attaches them to the GitHub release.
+
 ## Security
 
 - GUI auth is disabled unless `A2ALL_GUI_TOKEN` is set.

@@ -27,9 +27,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--addr" => {
                 i += 1;
                 if i < args.len() {
-                    addr = args[i]
-                        .parse()
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad --addr: {e}")))?;
+                    addr = args[i].parse().map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("bad --addr: {e}"),
+                        )
+                    })?;
                 }
             }
             "--rpc" => {
@@ -52,5 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Touch the engine so a cold start fails fast if the daemon is down.
     let _ = state.client.lock().await.call("engine.status", None).await;
 
-    serve(state, addr).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+    serve(state, addr)
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }

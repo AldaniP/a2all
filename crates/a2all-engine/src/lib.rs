@@ -68,6 +68,21 @@ impl Engine {
         self.register(Box::new(OpenAiCompatibleDriver::new(id, config)))
     }
 
+    pub fn configure_openai_compatible(
+        &mut self,
+        id: impl Into<String>,
+        config: OpenAiCompatibleConfig,
+    ) {
+        let id = id.into();
+        self.harnesses.retain(|h| h.id() != id);
+        self.harnesses
+            .push(Box::new(OpenAiCompatibleDriver::new(id, config)));
+    }
+
+    pub fn clear_openai_compatible(&mut self, id: &str) {
+        self.harnesses.retain(|h| h.id() != id);
+    }
+
     pub fn store(&self) -> &DocStore {
         &self.store
     }
@@ -222,6 +237,37 @@ impl Service for RpcService {
                     .delete_session(session_id)
                     .map_err(|e| internal_error(e.to_string()))?;
                 Ok(serde_json::json!({ "deleted": deleted }))
+            }
+            "provider.configure" => {
+                let api_key = params
+                    .get("api_key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| invalid_params("provider.configure requires params.api_key"))?;
+                if api_key.trim().is_empty() {
+                    return Err(invalid_params("provider.configure api_key cannot be empty"));
+                }
+                let base_url = params
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("http://127.0.0.1:31415/v1");
+                let model = params
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto");
+                self.engine.configure_openai_compatible(
+                    "freellmapi",
+                    OpenAiCompatibleConfig::new(base_url, api_key, model),
+                );
+                Ok(serde_json::json!({
+                    "configured": true,
+                    "harness_id": "freellmapi",
+                    "base_url": base_url,
+                    "model": model,
+                }))
+            }
+            "provider.clear" => {
+                self.engine.clear_openai_compatible("freellmapi");
+                Ok(serde_json::json!({ "configured": false }))
             }
             "run.turn" => {
                 let content = params

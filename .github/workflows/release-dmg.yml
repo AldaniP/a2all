@@ -1,0 +1,66 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-dmg:
+    name: Build DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: macos-13
+            rust_target: x86_64-apple-darwin
+            swift_target: x86_64-apple-macosx13.0
+          - arch: arm64
+            runner: macos-14
+            rust_target: aarch64-apple-darwin
+            swift_target: arm64-apple-macosx13.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Rust target
+        run: rustup target add '${{ matrix.rust_target }}'
+
+      - name: Build and package DMG
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          SWIFT_TARGET: ${{ matrix.swift_target }}
+          DMG_ARCH: ${{ matrix.arch }}
+        run: ./scripts/build_macos.sh
+
+      - name: Upload release asset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmgs-${{ matrix.arch }}
+          path: dist/a2all-macos-${{ matrix.arch }}.dmg
+
+  publish:
+    name: Publish GitHub release
+    needs: build-dmg
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dmgs-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish DMGs
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.dmg
+          generate_release_notes: true
+          draft: false

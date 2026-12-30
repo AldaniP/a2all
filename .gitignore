@@ -1,5 +1,7 @@
-# Rust build artifacts
+# Rust/build/package artifacts
 /target/
+/build/
+/dist/
 **/target/
 Cargo.lock.bak
 

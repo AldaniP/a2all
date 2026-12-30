@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  dmg-smoke:
+    name: Build macOS DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: macos-13
+            rust_target: x86_64-apple-darwin
+            swift_target: x86_64-apple-macosx13.0
+          - arch: arm64
+            runner: macos-14
+            rust_target: aarch64-apple-darwin
+            swift_target: arm64-apple-macosx13.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Rust target
+        run: rustup target add '${{ matrix.rust_target }}'
+
+      - name: Build and package DMG
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          SWIFT_TARGET: ${{ matrix.swift_target }}
+          DMG_ARCH: ${{ matrix.arch }}
+        run: ./scripts/build_macos.sh
+
+      - name: Upload DMG smoke artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2all-macos-${{ matrix.arch }}
+          path: dist/a2all-macos-${{ matrix.arch }}.dmg

@@ -34,10 +34,23 @@ fn parse_args() -> Args {
     args
 }
 
+fn freellmapi_provider_from_config() -> Option<(String, String, String)> {
+    let home = std::env::var("HOME").ok()?;
+    let path = Path::new(&home).join(".a2all/provider.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let api_key = v["api_key"].as_str()?.to_string();
+    let base_url = v["base_url"]
+        .as_str()
+        .unwrap_or("http://127.0.0.1:31415/v1")
+        .to_string();
+    let model = v["model"].as_str().unwrap_or("auto").to_string();
+    Some((api_key, base_url, model))
+}
+
 fn freellmapi_key_from_app() -> Option<String> {
     let home = std::env::var("HOME").ok()?;
-    let path = Path::new(&home)
-        .join("Library/Application Support/FreeLLMAPI/freeapi.db");
+    let path = Path::new(&home).join("Library/Application Support/FreeLLMAPI/freeapi.db");
     if !path.exists() {
         return None;
     }
@@ -62,13 +75,23 @@ async fn main() {
     let args = parse_args();
     let store = open_store(&args.db);
     let mut engine = Engine::new(store);
-    let api_key = std::env::var("FREELLMAPI_API_KEY").ok()
+    let provider_config = freellmapi_provider_from_config();
+    let api_key = provider_config
+        .as_ref()
+        .map(|v| v.0.clone())
+        .or_else(|| std::env::var("FREELLMAPI_API_KEY").ok())
         .or_else(freellmapi_key_from_app);
     if let Some(api_key) = api_key {
-        let base_url = std::env::var("FREELLMAPI_BASE_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:31415/v1".to_string());
-        let model = std::env::var("FREELLMAPI_MODEL")
-            .unwrap_or_else(|_| "auto".to_string());
+        let base_url = provider_config
+            .as_ref()
+            .map(|v| v.1.clone())
+            .or_else(|| std::env::var("FREELLMAPI_BASE_URL").ok())
+            .unwrap_or_else(|| "http://127.0.0.1:31415/v1".to_string());
+        let model = provider_config
+            .as_ref()
+            .map(|v| v.2.clone())
+            .or_else(|| std::env::var("FREELLMAPI_MODEL").ok())
+            .unwrap_or_else(|| "auto".to_string());
         engine = engine.with_openai_compatible(
             "freellmapi",
             OpenAiCompatibleConfig::new(base_url, api_key, model),
