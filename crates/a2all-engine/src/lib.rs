@@ -3,7 +3,10 @@
 
 use a2all_core::{Error as CoreError, Message, Result};
 use a2all_doc::DocStore;
-use a2all_harness::{ClaudeCodeConfig, ClaudeCodeDriver, Harness, MockHarness};
+use a2all_harness::{
+    AcpConfig, AcpDriver, ClaudeCodeConfig, ClaudeCodeDriver, Harness, MockHarness,
+};
+use a2all_plugin::{Plugin, PluginContext, PluginRegistry};
 use a2all_rpc::{internal_error, invalid_params, method_not_found, RpcError, Service};
 use serde::Serialize;
 use serde_json::Value;
@@ -12,6 +15,7 @@ use serde_json::Value;
 pub struct Engine {
     harnesses: Vec<Box<dyn Harness>>,
     store: DocStore,
+    plugins: PluginRegistry,
 }
 
 impl Engine {
@@ -19,7 +23,18 @@ impl Engine {
         Self {
             harnesses: Vec::new(),
             store,
+            plugins: PluginRegistry::new(),
         }
+    }
+
+    /// Register a plugin with the engine.
+    pub fn with_plugin(mut self, plugin: Box<dyn Plugin>) -> Self {
+        self.plugins.register(plugin);
+        self
+    }
+
+    pub fn plugins(&self) -> &PluginRegistry {
+        &self.plugins
     }
 
     /// Register a harness; turns are routed by harness id.
@@ -36,6 +51,11 @@ impl Engine {
     /// Register a Claude Code driver instance.
     pub fn with_claude_code(self, id: impl Into<String>, config: ClaudeCodeConfig) -> Self {
         self.register(Box::new(ClaudeCodeDriver::new(id, config)))
+    }
+
+    /// Register an ACP driver instance.
+    pub fn with_acp(self, id: impl Into<String>, config: AcpConfig) -> Self {
+        self.register(Box::new(AcpDriver::new(id, config)))
     }
 
     pub fn store(&self) -> &DocStore {
@@ -59,9 +79,19 @@ impl Engine {
             .iter()
             .find(|h| h.id() == harness_id)
             .ok_or_else(|| CoreError::Harness(format!("unknown harness: {harness_id}")))?;
+        // Plugin context for this turn.
+        let mut ctx = PluginContext::new();
+        ctx.harness_id = Some(harness_id.to_string());
+        ctx.session_id = Some(session_id);
+
         // Persist the user's turn.
         self.store.append_message(session_id, &prompt)?;
+        // Allow plugins to inspect/modify the prompt before running.
+        let mut prompt = prompt;
+        self.plugins.on_before_run(&mut ctx, &mut prompt).await;
         let out = harness.run(prompt).await?;
+        // Notify plugins of the result.
+        self.plugins.on_after_run(&mut ctx, &out).await;
         // Persist the assistant's response.
         self.store.append_message(session_id, &out)?;
         Ok(out)
@@ -278,5 +308,38 @@ mod tests {
     fn engine_routes_by_harness_id() {
         let engine = Engine::default().with_mock("a").with_mock("b");
         assert_eq!(engine.default_harness_id(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn run_turn_fires_plugins() {
+        struct CapturePlugin {
+            events: std::sync::Mutex<Vec<String>>,
+        }
+        impl CapturePlugin {
+            fn new() -> Self {
+                Self {
+                    events: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+        }
+        #[async_trait::async_trait]
+        impl Plugin for CapturePlugin {
+            fn id(&self) -> &str {
+                "capture"
+            }
+            async fn on_before_run(&self, _ctx: &mut PluginContext, _prompt: &mut Message) {
+                self.events.lock().unwrap().push("before".into());
+            }
+            async fn on_after_run(&self, _ctx: &mut PluginContext, _response: &Message) {
+                self.events.lock().unwrap().push("after".into());
+            }
+        }
+        let engine = Engine::default()
+            .with_mock("m")
+            .with_plugin(Box::new(CapturePlugin::new()));
+        let mut svc = RpcService::new(engine);
+        let params = serde_json::json!({ "content": "hello plugin" });
+        let out = svc.on_request("run.turn", &params).await.expect("ok");
+        assert_eq!(out["message"]["content"], "[m echo] hello plugin");
     }
 }

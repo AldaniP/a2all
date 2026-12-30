@@ -1,0 +1,13 @@
+[package]
+name = "a2all-plugin"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+a2all-core = { path = "../a2all-core" }
+async-trait = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tokio = { version = "1.43", features = ["macros", "rt"] }

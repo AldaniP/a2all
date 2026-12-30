@@ -16,12 +16,13 @@ This repository is the source of truth for the a2all AI harness.
 - `crates/a2all-harness`: The universal `Harness` trait and all agent drivers.
 - `crates/a2all-doc`: Durable SQLite persistence for sessions and messages.
 - `crates/a2all-rpc`: JSON-RPC 2.0 transport over Unix domain sockets.
+- `crates/a2all-plugin`: plugin hooks and registry for engine customization.
 - `crates/a2all-engine`: Daemon backend (engine runtime + RPC service + CLI).
 
 ## Roadmap
 - [x] Core types, harness trait, SQLite doc store, engine turn loop.
 - [x] JSON-RPC daemon over Unix socket + `a2all-cli` client.
 - [x] Claude Code driver (`stream-json`) with pure parser + tests.
-- [ ] ACP driver.
-- [ ] Plugin / scripting system for user customization.
+- [x] ACP driver (JSON-RPC session core + stdio adapter).
+- [x] Plugin system (registry + hooks wired into engine turns).
 - [ ] GUI (Tauri) on top of the RPC daemon.

@@ -19,6 +19,7 @@ a2all-core = { path = "../a2all-core" }
 a2all-doc = { path = "../a2all-doc" }
 a2all-harness = { path = "../a2all-harness" }
 a2all-rpc = { path = "../a2all-rpc" }
+a2all-plugin = { path = "../a2all-plugin" }
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
