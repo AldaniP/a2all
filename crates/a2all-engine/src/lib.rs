@@ -3,7 +3,7 @@
 
 use a2all_core::{Error as CoreError, Message, Result};
 use a2all_doc::DocStore;
-use a2all_harness::{Harness, MockHarness};
+use a2all_harness::{ClaudeCodeConfig, ClaudeCodeDriver, Harness, MockHarness};
 use a2all_rpc::{internal_error, invalid_params, method_not_found, RpcError, Service};
 use serde::Serialize;
 use serde_json::Value;
@@ -31,6 +31,11 @@ impl Engine {
     /// Register a mock harness for offline/demo use.
     pub fn with_mock(self, id: impl Into<String>) -> Self {
         self.register(Box::new(MockHarness::new(id)))
+    }
+
+    /// Register a Claude Code driver instance.
+    pub fn with_claude_code(self, id: impl Into<String>, config: ClaudeCodeConfig) -> Self {
+        self.register(Box::new(ClaudeCodeDriver::new(id, config)))
     }
 
     pub fn store(&self) -> &DocStore {

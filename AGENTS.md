@@ -21,6 +21,7 @@ This repository is the source of truth for the a2all AI harness.
 ## Roadmap
 - [x] Core types, harness trait, SQLite doc store, engine turn loop.
 - [x] JSON-RPC daemon over Unix socket + `a2all-cli` client.
-- [ ] Real harness drivers (Claude Code stream-json, ACP).
+- [x] Claude Code driver (`stream-json`) with pure parser + tests.
+- [ ] ACP driver.
 - [ ] Plugin / scripting system for user customization.
 - [ ] GUI (Tauri) on top of the RPC daemon.

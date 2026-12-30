@@ -1,5 +1,9 @@
 use a2all_core::{Error, Message, Result};
 
+pub mod claude_code;
+
+pub use claude_code::{parse_stream_json, ClaudeCodeConfig, ClaudeCodeDriver};
+
 /// The universal Harness abstraction: one trait over all agent drivers.
 #[async_trait::async_trait]
 pub trait Harness: Send + Sync {

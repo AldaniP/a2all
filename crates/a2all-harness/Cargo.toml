@@ -7,6 +7,5 @@ edition = "2021"
 a2all-core = { path = "../a2all-core" }
 thiserror = "2.0"
 async-trait = "0.1"
-
-[dev-dependencies]
-tokio = { version = "1.43", features = ["macros", "rt"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["macros", "rt", "process", "time"] }
