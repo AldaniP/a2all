@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 a2all-core = { path = "../a2all-core" }
 a2all-harness = { path = "../a2all-harness" }
+a2all-doc = { path = "../a2all-doc" }
 tokio = { version = "1.43", features = ["full"] }
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }

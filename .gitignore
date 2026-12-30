@@ -1,1 +1,4 @@
 /target
+*.db
+a2all-db
+a2all-engine.sock
