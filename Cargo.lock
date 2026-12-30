@@ -42,7 +42,9 @@ name = "a2all-harness"
 version = "0.1.0"
 dependencies = [
  "a2all-core",
+ "a2all-rpc",
  "async-trait",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

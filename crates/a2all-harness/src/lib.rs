@@ -1,7 +1,9 @@
 use a2all_core::{Error, Message, Result};
 
+pub mod acp;
 pub mod claude_code;
 
+pub use acp::{AcpConfig, AcpDriver};
 pub use claude_code::{parse_stream_json, ClaudeCodeConfig, ClaudeCodeDriver};
 
 /// The universal Harness abstraction: one trait over all agent drivers.

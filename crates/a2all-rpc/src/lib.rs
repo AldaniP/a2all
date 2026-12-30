@@ -40,6 +40,12 @@ impl RpcError {
     }
 }
 
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (code {})", self.message, self.code)
+    }
+}
+
 /// Helper: build a METHOD_NOT_FOUND error for `method`.
 pub fn method_not_found(method: &str) -> RpcError {
     RpcError::new(METHOD_NOT_FOUND, format!("method not found: {method}"))
