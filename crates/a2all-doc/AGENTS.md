@@ -5,10 +5,10 @@ This crate provides durable, SQLite-backed persistence for sessions, messages, a
 ## Responsibilities
 - Own the on-disk schema (`sessions`, `messages`, `activities`, `usage_logs`) with `PRAGMA foreign_keys = ON`.
 - Run idempotent migrations in `DocStore::migrate` by inspecting `PRAGMA table_info(sessions)` and `PRAGMA table_info(messages)` before issuing `ALTER TABLE ... ADD COLUMN`, and backfilling `updated_at` from `created_at` where empty.
-- Provide a safe, thread-safe handle (`DocStore`) over a single SQLite connection.
+- Provide a safe, thread-safe handle (`DocStore`) over a single SQLite connection, emitting `tracing` events for store open, session lifecycle, and usage recording (never logging secrets or raw SQL error strings).
 
 ## Key Types
-- `Session` (includes `pinned`, `archived`, `trashed_at`, `created_at`, `updated_at`, `model`, `temperature`, `max_tokens`, `system_prompt`)
+- `Session` (includes `pinned`, `archived`, `trashed_at`, `created_at`, `updated_at`, `model`, `temperature`, `max_tokens`, `system_prompt`, `context_budget_tokens`, `max_steps`)
 - `StoredMessage` (includes `metadata: Option<serde_json::Value>`)
 - `SessionFilter` (`Active`, `Pinned`, `Archived`, `Trash`, `All`)
 - `SessionSearchHit`, `HarnessUsage`, `ModelUsage`, `UsageSummary`, `DbStats`, `ExportedSession`

@@ -17,7 +17,10 @@ use a2all_rpc::{
     internal_error, invalid_params, method_not_found, ConcurrentService, RpcError, Service,
     StreamWriter,
 };
+pub mod context;
+
 use serde::{Deserialize, Serialize};
+use tracing::Instrument;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -523,6 +526,9 @@ pub struct Engine {
     started_at: std::time::Instant,
     turn_counter: std::sync::atomic::AtomicU64,
     config_dir: std::path::PathBuf,
+    context_budget_tokens: Option<usize>,
+    max_tool_calls: Option<usize>,
+    max_turn_tokens: Option<usize>,
 }
 
 impl Engine {
@@ -539,7 +545,54 @@ impl Engine {
             started_at: Instant::now(),
             turn_counter: AtomicU64::new(0),
             config_dir: default_config_dir(),
+            context_budget_tokens: None,
+            max_tool_calls: None,
+            max_turn_tokens: None,
         }
+    }
+
+    /// Cap estimated history tokens per turn (fallback when session setting is unset;
+    /// overrides `A2ALL_CONTEXT_BUDGET_TOKENS`).
+    pub fn with_context_budget(mut self, tokens: Option<usize>) -> Self {
+        self.context_budget_tokens = tokens;
+        self
+    }
+
+    /// Cancel a turn after this many tool calls (fallback when session setting is unset;
+    /// overrides `A2ALL_MAX_TOOL_CALLS`).
+    pub fn with_max_tool_calls(mut self, n: Option<usize>) -> Self {
+        self.max_tool_calls = n;
+        self
+    }
+
+    /// Cancel a turn when reported total tokens exceed this limit
+    /// (overrides `A2ALL_MAX_TURN_TOKENS`).
+    pub fn with_max_turn_tokens(mut self, n: Option<usize>) -> Self {
+        self.max_turn_tokens = n;
+        self
+    }
+
+    fn effective_context_budget(&self, session: Option<&Session>) -> Option<usize> {
+        session
+            .and_then(|s| s.context_budget_tokens)
+            .filter(|n| *n > 0)
+            .map(|n| n as usize)
+            .or(self.context_budget_tokens)
+            .or_else(|| context::env_usize(context::BUDGET_ENV))
+    }
+
+    fn effective_max_tool_calls(&self, session: Option<&Session>) -> Option<usize> {
+        session
+            .and_then(|s| s.max_steps)
+            .filter(|n| *n > 0)
+            .map(|n| n as usize)
+            .or(self.max_tool_calls)
+            .or_else(|| context::env_usize(context::MAX_STEPS_ENV))
+    }
+
+    fn effective_max_turn_tokens(&self) -> Option<usize> {
+        self.max_turn_tokens
+            .or_else(|| context::env_usize(context::MAX_TURN_TOKENS_ENV))
     }
 
     /// Override the directory used for `provider.json` and `harnesses.json`.
@@ -981,97 +1034,158 @@ impl Engine {
         let mut prompt = prompt;
         self.plugins.on_before_run(&mut ctx, &mut prompt).await;
 
-        let started = Instant::now();
-        let has_overrides = options.model.is_some()
-            || options.temperature.is_some()
-            || options.max_tokens.is_some()
-            || options.system_prompt.is_some()
-            || !options.attachments.is_empty();
-        let result = if has_overrides {
-            let (tx, _rx) = mpsc::unbounded_channel();
-            let (_cancel_tx, cancel_rx) = watch::channel(false);
-            let session = self.store.get_session(session_id)?;
-            let provider = self.provider_record(harness_id);
-            let merged = self.merge_options(&options, session.as_ref(), provider.as_ref());
-            let mut history = self
-                .store
-                .list_messages(session_id)?
-                .into_iter()
-                .map(|m| Message {
-                    role: m.role,
-                    content: m.content,
-                })
-                .collect::<Vec<_>>();
-            // Drop the prompt we just appended so history holds only prior turns.
-            if !history.is_empty() {
-                history.pop();
-            }
-            let turn_seq = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            harness
-                .run_stream(RunContext {
-                    turn_id: format!("turn-{session_id}-{turn_seq}"),
-                    session_id,
-                    prompt: prompt.clone(),
-                    history,
-                    options: merged,
-                    events: tx,
-                    cancel: cancel_rx,
-                })
-                .await
-                .map(|o| (o.message, o.usage))
-        } else {
-            harness.run(prompt).await.map(|m| (m, None))
-        };
+        let turn_seq = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let turn_id = format!("turn-{session_id}-{turn_seq}");
+        let span = tracing::info_span!("turn", session_id, turn_id = %turn_id);
+        async {
+            tracing::info!(harness_id, "turn started");
+            let started = Instant::now();
+            let has_overrides = options.model.is_some()
+                || options.temperature.is_some()
+                || options.max_tokens.is_some()
+                || options.system_prompt.is_some()
+                || !options.attachments.is_empty();
+            let result = if has_overrides {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let (_cancel_tx, cancel_rx) = watch::channel(false);
+                let session = self.store.get_session(session_id)?;
+                let provider = self.provider_record(harness_id);
+                let merged = self.merge_options(&options, session.as_ref(), provider.as_ref());
+                let mut history = self
+                    .store
+                    .list_messages(session_id)?
+                    .into_iter()
+                    .map(|m| Message {
+                        role: m.role,
+                        content: m.content,
+                    })
+                    .collect::<Vec<_>>();
+                // Drop the prompt we just appended so history holds only prior turns.
+                if !history.is_empty() {
+                    history.pop();
+                }
+                if let Some(budget) = self.effective_context_budget(session.as_ref()) {
+                    let sys_tokens = merged
+                        .system_prompt
+                        .as_deref()
+                        .map(context::estimate_tokens)
+                        .unwrap_or(0);
+                    let prompt_tokens = context::estimate_tokens(&prompt.content);
+                    if let Some(report) =
+                        context::apply_budget(&mut history, sys_tokens, prompt_tokens, budget)
+                    {
+                        tracing::warn!(
+                            dropped = report.dropped_messages,
+                            tokens_before = report.tokens_before,
+                            tokens_after = report.tokens_after,
+                            budget = report.budget,
+                            "context budget exceeded; trimmed oldest history"
+                        );
+                        let trim_ev = TurnEvent::Progress {
+                            stage: "context_trimmed".to_string(),
+                            detail: format!(
+                                "dropped {} oldest message(s): ~{} -> ~{} tokens (budget {})",
+                                report.dropped_messages,
+                                report.tokens_before,
+                                report.tokens_after,
+                                report.budget
+                            ),
+                        };
+                        let mut last_progress = None;
+                        self.plugins.on_turn_event(&ctx, &trim_ev).await;
+                        self.persist_activity_event(
+                            session_id,
+                            &turn_id,
+                            &trim_ev,
+                            &mut last_progress,
+                        );
+                    }
+                }
+                harness
+                    .run_stream(RunContext {
+                        turn_id: turn_id.clone(),
+                        session_id,
+                        prompt: prompt.clone(),
+                        history,
+                        options: merged,
+                        events: tx,
+                        cancel: cancel_rx,
+                    })
+                    .await
+                    .map(|o| (o.message, o.usage))
+            } else {
+                harness.run(prompt).await.map(|m| (m, None))
+            };
 
-        let latency_ms = started.elapsed().as_millis() as u64;
-        match result {
-            Ok((out, usage)) => {
-                let model = usage
-                    .as_ref()
-                    .and_then(|u| u.model.clone())
-                    .or_else(|| options.model.clone())
-                    .or_else(|| harness.default_model());
-                let (in_tok, out_tok, tot_tok) = usage
-                    .as_ref()
-                    .map(|u| (u.input_tokens, u.output_tokens, u.total_tokens))
-                    .unwrap_or((0, 0, 0));
-                let _ = self.store.record_usage(
-                    Some(session_id),
-                    harness_id,
-                    model.as_deref(),
-                    in_tok,
-                    out_tok,
-                    tot_tok,
-                    Some(latency_ms),
-                    true,
-                    None,
-                );
-                self.plugins.on_after_run(&mut ctx, &out).await;
-                let meta = json!({
-                    "harness_id": harness_id,
-                    "usage": usage,
-                    "cancelled": false,
-                });
-                self.store
-                    .append_message_with_meta(session_id, &out, Some(&meta))?;
-                Ok(out)
-            }
-            Err(err) => {
-                let model = options.model.clone().or_else(|| harness.default_model());
-                let _ = self.store.record_usage(
-                    Some(session_id),
-                    harness_id,
-                    model.as_deref(),
-                    0,
-                    0,
-                    0,
-                    Some(latency_ms),
-                    false,
-                    Some(&err.to_string()),
-                );
-                Err(err)
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match result {
+                Ok((out, usage)) => {
+                    let model = usage
+                        .as_ref()
+                        .and_then(|u| u.model.clone())
+                        .or_else(|| options.model.clone())
+                        .or_else(|| harness.default_model());
+                    let (in_tok, out_tok, tot_tok) = usage
+                        .as_ref()
+                        .map(|u| (u.input_tokens, u.output_tokens, u.total_tokens))
+                        .unwrap_or((0, 0, 0));
+                    if usage.is_some() {
+                        tracing::info!(
+                            input_tokens = in_tok,
+                            output_tokens = out_tok,
+                            total_tokens = tot_tok,
+                            "token usage"
+                        );
+                    }
+                    let _ = self.store.record_usage(
+                        Some(session_id),
+                        harness_id,
+                        model.as_deref(),
+                        in_tok,
+                        out_tok,
+                        tot_tok,
+                        Some(latency_ms),
+                        true,
+                        None,
+                    );
+                    self.plugins.on_after_run(&mut ctx, &out).await;
+                    let meta = json!({
+                        "turn_id": turn_id,
+                        "harness_id": harness_id,
+                        "usage": usage,
+                        "cancelled": false,
+                    });
+                    self.store
+                        .append_message_with_meta(session_id, &out, Some(&meta))?;
+                    tracing::info!(harness_id, latency_ms, total_tokens = tot_tok, "turn finished");
+                    Ok(out)
+                }
+                Err(err) => {
+                    let redacted = redact_for_log(&err.to_string());
+                    tracing::error!(
+                        harness_id,
+                        latency_ms,
+                        error = %redacted,
+                        "provider error"
+                    );
+                    let model = options.model.clone().or_else(|| harness.default_model());
+                    let _ = self.store.record_usage(
+                        Some(session_id),
+                        harness_id,
+                        model.as_deref(),
+                        0,
+                        0,
+                        0,
+                        Some(latency_ms),
+                        false,
+                        Some(&redacted),
+                    );
+                    Err(err)
+                }
             }
         }
+        .instrument(span)
+        .await
     }
 
     /// Execute a streaming turn, emitting `turn.event` notifications and persisting activity/usage.
@@ -1218,106 +1332,326 @@ impl Engine {
 
         let turn_seq = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("turn-{session_id}-{turn_seq}");
-        let mut ctx = PluginContext::new();
-        ctx.session_id = Some(session_id);
-        ctx.harness_id = Some(primary_harness_id.clone());
-        self.plugins.on_before_run(&mut ctx, &mut prompt).await;
+        let span = tracing::info_span!("turn", session_id, turn_id = %turn_id);
+        let turn_span = span.clone();
+        async move {
+            let mut ctx = PluginContext::new();
+            ctx.session_id = Some(session_id);
+            ctx.harness_id = Some(primary_harness_id.clone());
+            self.plugins.on_before_run(&mut ctx, &mut prompt).await;
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        {
-            let mut active = self.active_turns.write().await;
-            active.insert(
-                session_id,
-                ActiveTurn {
-                    turn_id: turn_id.clone(),
-                    harness_id: primary_harness_id.clone(),
-                    started_at: utc_now_rfc3339(),
-                    cancel_tx: cancel_tx.clone(),
-                },
-            );
-        }
-        let mut guard = ActiveTurnGuard {
-            active_turns: &self.active_turns,
-            session_id,
-            turn_id: turn_id.clone(),
-            cleaned: false,
-        };
-
-        let started_event = TurnEvent::Started {
-            session_id,
-            harness_id: primary_harness_id.clone(),
-            turn_id: turn_id.clone(),
-        };
-        emit_event(&notify, &self.plugins, &ctx, &started_event).await;
-
-        let saw_completed = Arc::new(AtomicBool::new(false));
-        let saw_cancelled = Arc::new(AtomicBool::new(false));
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TurnEvent>();
-
-        let forward_notify = notify.clone();
-        let forward_saw_completed = Arc::clone(&saw_completed);
-        let forward_saw_cancelled = Arc::clone(&saw_cancelled);
-        let forward_turn_id = turn_id.clone();
-        // Forward events in real time without holding Engine borrows inside spawn.
-        let mut last_progress: Option<(String, String)> = None;
-        let mut active_harness_id = primary_harness_id.clone();
-        let mut final_outcome: Option<std::result::Result<(String, TurnOutput), CoreError>> = None;
-
-        for (idx, candidate_id) in candidates.iter().enumerate() {
-            let Some(harness) = self.get_harness(candidate_id) else {
-                continue;
-            };
-            active_harness_id = candidate_id.clone();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
             {
                 let mut active = self.active_turns.write().await;
-                if let Some(entry) = active.get_mut(&session_id) {
-                    entry.harness_id = candidate_id.clone();
-                }
+                active.insert(
+                    session_id,
+                    ActiveTurn {
+                        turn_id: turn_id.clone(),
+                        harness_id: primary_harness_id.clone(),
+                        started_at: utc_now_rfc3339(),
+                        cancel_tx: cancel_tx.clone(),
+                    },
+                );
             }
-            ctx.harness_id = Some(candidate_id.clone());
-
-            let provider = self.provider_record(candidate_id);
-            let merged_options =
-                self.merge_options(&req.options, Some(&session_obj), provider.as_ref());
-            let run_ctx = RunContext {
-                turn_id: turn_id.clone(),
+            let mut guard = ActiveTurnGuard {
+                active_turns: &self.active_turns,
                 session_id,
-                prompt: prompt.clone(),
-                history: history.clone(),
-                options: merged_options.clone(),
-                events: event_tx.clone(),
-                cancel: cancel_rx.clone(),
+                turn_id: turn_id.clone(),
+                cleaned: false,
             };
 
-            let attempt_started = Instant::now();
-            let harness_handle = Arc::clone(&harness);
-            let mut run_task =
-                tokio::spawn(async move { harness_handle.run_stream(run_ctx).await });
+            let started_event = TurnEvent::Started {
+                session_id,
+                harness_id: primary_harness_id.clone(),
+                turn_id: turn_id.clone(),
+            };
+            tracing::info!(harness_id = %primary_harness_id, "turn started");
+            emit_event(&notify, &self.plugins, &ctx, &started_event).await;
 
-            let attempt_res = loop {
-                tokio::select! {
-                    biased;
-                    maybe_ev = event_rx.recv() => {
-                        if let Some(ev) = maybe_ev {
+            let saw_completed = Arc::new(AtomicBool::new(false));
+            let saw_cancelled = Arc::new(AtomicBool::new(false));
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TurnEvent>();
+
+            let forward_notify = notify.clone();
+            let forward_saw_completed = Arc::clone(&saw_completed);
+            let forward_saw_cancelled = Arc::clone(&saw_cancelled);
+            let forward_turn_id = turn_id.clone();
+            // Forward events in real time without holding Engine borrows inside spawn.
+            let mut last_progress: Option<(String, String)> = None;
+            let mut active_harness_id = primary_harness_id.clone();
+            let mut final_outcome: Option<std::result::Result<(String, TurnOutput), CoreError>> =
+                None;
+
+            let mut history = history;
+            if let Some(budget) = self.effective_context_budget(Some(&session_obj)) {
+                let primary_provider = self.provider_record(&primary_harness_id);
+                let primary_opts = self.merge_options(
+                    &req.options,
+                    Some(&session_obj),
+                    primary_provider.as_ref(),
+                );
+                let sys_tokens = primary_opts
+                    .system_prompt
+                    .as_deref()
+                    .map(context::estimate_tokens)
+                    .unwrap_or(0);
+                let prompt_tokens = context::estimate_tokens(&prompt.content);
+                if let Some(report) =
+                    context::apply_budget(&mut history, sys_tokens, prompt_tokens, budget)
+                {
+                    tracing::warn!(
+                        dropped = report.dropped_messages,
+                        tokens_before = report.tokens_before,
+                        tokens_after = report.tokens_after,
+                        budget = report.budget,
+                        "context budget exceeded; trimmed oldest history"
+                    );
+                    let ev = TurnEvent::Progress {
+                        stage: "context_trimmed".to_string(),
+                        detail: format!(
+                            "dropped {} oldest message(s): ~{} -> ~{} tokens (budget {})",
+                            report.dropped_messages,
+                            report.tokens_before,
+                            report.tokens_after,
+                            report.budget
+                        ),
+                    };
+                    self.handle_stream_event(
+                        &forward_notify,
+                        &ctx,
+                        session_id,
+                        &forward_turn_id,
+                        &ev,
+                        &forward_saw_completed,
+                        &forward_saw_cancelled,
+                        &mut last_progress,
+                    )
+                    .await;
+                }
+            }
+
+            let max_tool_calls = self.effective_max_tool_calls(Some(&session_obj));
+            let max_turn_tokens = self.effective_max_turn_tokens();
+            let mut tool_calls_seen = 0usize;
+            let mut guard_cancel_reason: Option<String> = None;
+
+            for (idx, candidate_id) in candidates.iter().enumerate() {
+                let Some(harness) = self.get_harness(candidate_id) else {
+                    continue;
+                };
+                active_harness_id = candidate_id.clone();
+                {
+                    let mut active = self.active_turns.write().await;
+                    if let Some(entry) = active.get_mut(&session_id) {
+                        entry.harness_id = candidate_id.clone();
+                    }
+                }
+                ctx.harness_id = Some(candidate_id.clone());
+
+                let provider = self.provider_record(candidate_id);
+                let merged_options =
+                    self.merge_options(&req.options, Some(&session_obj), provider.as_ref());
+                let run_ctx = RunContext {
+                    turn_id: turn_id.clone(),
+                    session_id,
+                    prompt: prompt.clone(),
+                    history: history.clone(),
+                    options: merged_options.clone(),
+                    events: event_tx.clone(),
+                    cancel: cancel_rx.clone(),
+                };
+
+                let attempt_started = Instant::now();
+                let harness_handle = Arc::clone(&harness);
+                let attempt_span = turn_span.clone();
+                let mut run_task = tokio::spawn(
+                    async move { harness_handle.run_stream(run_ctx).await }
+                        .instrument(attempt_span),
+                );
+
+                let attempt_res = loop {
+                    tokio::select! {
+                        biased;
+                        maybe_ev = event_rx.recv() => {
+                            if let Some(ev) = maybe_ev {
+                                let guard_ev = check_turn_guards(
+                                    &ev,
+                                    &mut tool_calls_seen,
+                                    max_tool_calls,
+                                    max_turn_tokens,
+                                    &mut guard_cancel_reason,
+                                    &cancel_rx,
+                                    &cancel_tx,
+                                );
+                                self.handle_stream_event(
+                                    &forward_notify,
+                                    &ctx,
+                                    session_id,
+                                    &forward_turn_id,
+                                    &ev,
+                                    &forward_saw_completed,
+                                    &forward_saw_cancelled,
+                                    &mut last_progress,
+                                ).await;
+                                if let Some(notice) = guard_ev {
+                                    self.handle_stream_event(
+                                        &forward_notify,
+                                        &ctx,
+                                        session_id,
+                                        &forward_turn_id,
+                                        &notice,
+                                        &forward_saw_completed,
+                                        &forward_saw_cancelled,
+                                        &mut last_progress,
+                                    ).await;
+                                }
+                            }
+                        }
+                        join_res = &mut run_task => {
+                            break join_res;
+                        }
+                    }
+                };
+
+                // Drain any events queued right before the driver returned.
+                while let Ok(ev) = event_rx.try_recv() {
+                    let guard_ev = check_turn_guards(
+                        &ev,
+                        &mut tool_calls_seen,
+                        max_tool_calls,
+                        max_turn_tokens,
+                        &mut guard_cancel_reason,
+                        &cancel_rx,
+                        &cancel_tx,
+                    );
+                    self.handle_stream_event(
+                        &forward_notify,
+                        &ctx,
+                        session_id,
+                        &forward_turn_id,
+                        &ev,
+                        &forward_saw_completed,
+                        &forward_saw_cancelled,
+                        &mut last_progress,
+                    )
+                    .await;
+                    if let Some(notice) = guard_ev {
+                        self.handle_stream_event(
+                            &forward_notify,
+                            &ctx,
+                            session_id,
+                            &forward_turn_id,
+                            &notice,
+                            &forward_saw_completed,
+                            &forward_saw_cancelled,
+                            &mut last_progress,
+                        )
+                        .await;
+                    }
+                }
+
+                let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+                let res = match attempt_res {
+                    Ok(inner) => inner,
+                    Err(join_err) => Err(CoreError::Harness(format!(
+                        "turn task panicked: {join_err}"
+                    ))),
+                };
+
+                match res {
+                    Ok(mut out) => {
+                        if guard_cancel_reason.is_some()
+                            && !out.cancelled
+                            && !saw_completed.load(Ordering::Relaxed)
+                        {
+                            out.cancelled = true;
+                        }
+                        let model = out
+                            .usage
+                            .as_ref()
+                            .and_then(|u| u.model.clone())
+                            .or_else(|| merged_options.model.clone())
+                            .or_else(|| harness.default_model());
+                        let (in_tok, out_tok, tot_tok) = out
+                            .usage
+                            .as_ref()
+                            .map(|u| (u.input_tokens, u.output_tokens, u.total_tokens))
+                            .unwrap_or((0, 0, 0));
+                        let _ = self.store.record_usage(
+                            Some(session_id),
+                            candidate_id,
+                            model.as_deref(),
+                            in_tok,
+                            out_tok,
+                            tot_tok,
+                            Some(elapsed_ms),
+                            !out.cancelled,
+                            out.cancelled.then_some(
+                                guard_cancel_reason.as_deref().unwrap_or("cancelled"),
+                            ),
+                        );
+                        final_outcome = Some(Ok((candidate_id.clone(), out)));
+                        break;
+                    }
+                    Err(err) => {
+                        let redacted = redact_for_log(&err.to_string());
+                        let model = merged_options
+                            .model
+                            .clone()
+                            .or_else(|| harness.default_model());
+                        let _ = self.store.record_usage(
+                            Some(session_id),
+                            candidate_id,
+                            model.as_deref(),
+                            0,
+                            0,
+                            0,
+                            Some(elapsed_ms),
+                            false,
+                            Some(&redacted),
+                        );
+                        let was_cancelled = *cancel_rx.borrow();
+                        if !was_cancelled && idx + 1 < candidates.len() {
+                            let next_id = &candidates[idx + 1];
+                            tracing::warn!(
+                                harness_id = %candidate_id,
+                                next_harness_id = %next_id,
+                                elapsed_ms,
+                                error = %redacted,
+                                "provider failed; falling back"
+                            );
+                            let fallback_ev = TurnEvent::Progress {
+                                stage: "fallback".to_string(),
+                                detail: format!(
+                                    "{candidate_id} failed ({redacted}); falling back to {next_id}"
+                                ),
+                            };
                             self.handle_stream_event(
                                 &forward_notify,
                                 &ctx,
                                 session_id,
                                 &forward_turn_id,
-                                &ev,
+                                &fallback_ev,
                                 &forward_saw_completed,
                                 &forward_saw_cancelled,
                                 &mut last_progress,
-                            ).await;
+                            )
+                            .await;
+                            continue;
                         }
-                    }
-                    join_res = &mut run_task => {
-                        break join_res;
+                        tracing::error!(
+                            harness_id = %candidate_id,
+                            elapsed_ms,
+                            error = %redacted,
+                            "provider error"
+                        );
+                        final_outcome = Some(Err(err));
+                        break;
                     }
                 }
-            };
+            }
 
-            // Drain any events queued right before the driver returned.
+            drop(event_tx);
             while let Ok(ev) = event_rx.try_recv() {
                 self.handle_stream_event(
                     &forward_notify,
@@ -1332,119 +1666,70 @@ impl Engine {
                 .await;
             }
 
-            let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
-            let res = match attempt_res {
-                Ok(inner) => inner,
-                Err(join_err) => Err(CoreError::Harness(format!(
-                    "turn task panicked: {join_err}"
-                ))),
-            };
+            guard.cleanup().await;
 
-            match res {
-                Ok(out) => {
-                    let model = out
-                        .usage
-                        .as_ref()
-                        .and_then(|u| u.model.clone())
-                        .or_else(|| merged_options.model.clone())
-                        .or_else(|| harness.default_model());
-                    let (in_tok, out_tok, tot_tok) = out
-                        .usage
-                        .as_ref()
-                        .map(|u| (u.input_tokens, u.output_tokens, u.total_tokens))
-                        .unwrap_or((0, 0, 0));
-                    let _ = self.store.record_usage(
-                        Some(session_id),
-                        candidate_id,
-                        model.as_deref(),
-                        in_tok,
-                        out_tok,
-                        tot_tok,
-                        Some(elapsed_ms),
-                        !out.cancelled,
-                        out.cancelled.then_some("cancelled"),
-                    );
-                    final_outcome = Some(Ok((candidate_id.clone(), out)));
-                    break;
-                }
-                Err(err) => {
-                    let model = merged_options
-                        .model
-                        .clone()
-                        .or_else(|| harness.default_model());
-                    let _ = self.store.record_usage(
-                        Some(session_id),
-                        candidate_id,
-                        model.as_deref(),
-                        0,
-                        0,
-                        0,
-                        Some(elapsed_ms),
-                        false,
-                        Some(&err.to_string()),
-                    );
-                    let was_cancelled = *cancel_rx.borrow();
-                    if !was_cancelled && idx + 1 < candidates.len() {
-                        let next_id = &candidates[idx + 1];
-                        let fallback_ev = TurnEvent::Progress {
-                            stage: "fallback".to_string(),
-                            detail: format!(
-                                "{candidate_id} failed ({err}); falling back to {next_id}"
-                            ),
+            match final_outcome.unwrap_or_else(|| Err(CoreError::Harness("no harness ran".into())))
+            {
+                Ok((used_harness_id, out)) => {
+                    ctx.harness_id = Some(used_harness_id.clone());
+                    let meta = json!({
+                        "turn_id": turn_id,
+                        "harness_id": used_harness_id,
+                        "usage": out.usage,
+                        "cancelled": out.cancelled,
+                    });
+                    if !out.cancelled || !out.message.content.is_empty() {
+                        self.store
+                            .append_message_with_meta(session_id, &out.message, Some(&meta))?;
+                    }
+                    if out.cancelled && !saw_cancelled.load(Ordering::Relaxed) {
+                        let ev = TurnEvent::Cancelled {
+                            reason: guard_cancel_reason
+                                .unwrap_or_else(|| "cancelled by user".into()),
                         };
                         self.handle_stream_event(
-                            &forward_notify,
+                            &notify,
                             &ctx,
                             session_id,
-                            &forward_turn_id,
-                            &fallback_ev,
-                            &forward_saw_completed,
-                            &forward_saw_cancelled,
+                            &turn_id,
+                            &ev,
+                            &saw_completed,
+                            &saw_cancelled,
                             &mut last_progress,
                         )
                         .await;
-                        continue;
+                    } else if !out.cancelled && !saw_completed.load(Ordering::Relaxed) {
+                        let ev = TurnEvent::Completed {
+                            message: out.message.clone(),
+                            usage: out.usage.clone(),
+                        };
+                        self.handle_stream_event(
+                            &notify,
+                            &ctx,
+                            session_id,
+                            &turn_id,
+                            &ev,
+                            &saw_completed,
+                            &saw_cancelled,
+                            &mut last_progress,
+                        )
+                        .await;
                     }
-                    final_outcome = Some(Err(err));
-                    break;
+                    self.plugins.on_after_run(&mut ctx, &out.message).await;
+                    Ok(StreamTurnResult {
+                        session_id,
+                        harness_id: used_harness_id,
+                        turn_id,
+                        message: out.message,
+                        usage: out.usage,
+                        cancelled: out.cancelled,
+                    })
                 }
-            }
-        }
-
-        drop(event_tx);
-        while let Ok(ev) = event_rx.try_recv() {
-            self.handle_stream_event(
-                &forward_notify,
-                &ctx,
-                session_id,
-                &forward_turn_id,
-                &ev,
-                &forward_saw_completed,
-                &forward_saw_cancelled,
-                &mut last_progress,
-            )
-            .await;
-        }
-
-        guard.cleanup().await;
-
-        match final_outcome.unwrap_or_else(|| Err(CoreError::Harness("no harness ran".into()))) {
-            Ok((used_harness_id, out)) => {
-                ctx.harness_id = Some(used_harness_id.clone());
-                let meta = json!({
-                    "turn_id": turn_id,
-                    "harness_id": used_harness_id,
-                    "usage": out.usage,
-                    "cancelled": out.cancelled,
-                });
-                if !out.cancelled || !out.message.content.is_empty() {
-                    self.store
-                        .append_message_with_meta(session_id, &out.message, Some(&meta))?;
-                }
-                if out.cancelled && !saw_cancelled.load(Ordering::Relaxed) {
-                    let ev = TurnEvent::Cancelled {
-                        reason: "cancelled by user".into(),
+                Err(err) => {
+                    let ev = TurnEvent::Error {
+                        message: redact_for_log(&err.to_string()),
                     };
+                    ctx.harness_id = Some(active_harness_id);
                     self.handle_stream_event(
                         &notify,
                         &ctx,
@@ -1456,52 +1741,12 @@ impl Engine {
                         &mut last_progress,
                     )
                     .await;
-                } else if !out.cancelled && !saw_completed.load(Ordering::Relaxed) {
-                    let ev = TurnEvent::Completed {
-                        message: out.message.clone(),
-                        usage: out.usage.clone(),
-                    };
-                    self.handle_stream_event(
-                        &notify,
-                        &ctx,
-                        session_id,
-                        &turn_id,
-                        &ev,
-                        &saw_completed,
-                        &saw_cancelled,
-                        &mut last_progress,
-                    )
-                    .await;
+                    Err(err)
                 }
-                self.plugins.on_after_run(&mut ctx, &out.message).await;
-                Ok(StreamTurnResult {
-                    session_id,
-                    harness_id: used_harness_id,
-                    turn_id,
-                    message: out.message,
-                    usage: out.usage,
-                    cancelled: out.cancelled,
-                })
-            }
-            Err(err) => {
-                let ev = TurnEvent::Error {
-                    message: err.to_string(),
-                };
-                ctx.harness_id = Some(active_harness_id);
-                self.handle_stream_event(
-                    &notify,
-                    &ctx,
-                    session_id,
-                    &turn_id,
-                    &ev,
-                    &saw_completed,
-                    &saw_cancelled,
-                    &mut last_progress,
-                )
-                .await;
-                Err(err)
             }
         }
+        .instrument(span)
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1517,11 +1762,44 @@ impl Engine {
         last_progress: &mut Option<(String, String)>,
     ) {
         match event {
-            TurnEvent::Completed { .. } => {
+            TurnEvent::Completed { usage, .. } => {
                 saw_completed.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    session_id,
+                    turn_id,
+                    input_tokens = usage.as_ref().map(|u| u.input_tokens),
+                    output_tokens = usage.as_ref().map(|u| u.output_tokens),
+                    total_tokens = usage.as_ref().map(|u| u.total_tokens),
+                    "turn finished"
+                );
             }
-            TurnEvent::Cancelled { .. } => {
+            TurnEvent::Cancelled { reason } => {
                 saw_cancelled.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    session_id,
+                    turn_id,
+                    reason = %redact_for_log(reason),
+                    "turn cancelled"
+                );
+            }
+            TurnEvent::Error { message } => {
+                tracing::error!(
+                    session_id,
+                    turn_id,
+                    error = %redact_for_log(message),
+                    "turn error"
+                );
+            }
+            TurnEvent::Usage { usage } => {
+                tracing::info!(
+                    session_id,
+                    turn_id,
+                    input_tokens = usage.input_tokens,
+                    output_tokens = usage.output_tokens,
+                    total_tokens = usage.total_tokens,
+                    model = ?usage.model,
+                    "token usage"
+                );
             }
             _ => {}
         }
@@ -1700,6 +1978,7 @@ impl Engine {
             })
         };
         if let Some((turn_id, harness_id)) = found {
+            tracing::info!(session_id, turn_id = %turn_id, harness_id = %harness_id, "cancel requested");
             if let Some(harness) = self.get_harness(&harness_id) {
                 let _ = harness.cancel(&turn_id).await;
             }
@@ -2486,6 +2765,14 @@ impl RpcService {
             h
         };
 
+        if !matches!(health.status, HealthStatus::Healthy) {
+            tracing::warn!(
+                provider_id = %health.id,
+                status = ?health.status,
+                detail = %redact_for_log(&health.detail),
+                "provider health check non-healthy"
+            );
+        }
         serde_json::to_value(health).map_err(|e| internal_error(format!("serialize: {e}")))
     }
 
@@ -2543,12 +2830,20 @@ impl RpcService {
                 "models": [fallback_model],
                 "source": "fallback",
             })),
-            Err(err) => Ok(json!({
-                "id": target_id,
-                "models": [fallback_model],
-                "source": "fallback",
-                "error": err.to_string(),
-            })),
+            Err(err) => {
+                let redacted = redact_for_log(&err.to_string());
+                tracing::warn!(
+                    provider_id = %target_id,
+                    error = %redacted,
+                    "provider model listing failed"
+                );
+                Ok(json!({
+                    "id": target_id,
+                    "models": [fallback_model],
+                    "source": "fallback",
+                    "error": redacted,
+                }))
+            }
         }
     }
 }
@@ -2590,6 +2885,8 @@ fn merge_session_settings(
         temperature: existing.temperature,
         max_tokens: existing.max_tokens,
         system_prompt: existing.system_prompt.clone(),
+        context_budget_tokens: existing.context_budget_tokens,
+        max_steps: existing.max_steps,
     };
     let Some(obj) = params.as_object() else {
         return Ok(settings);
@@ -2627,6 +2924,12 @@ fn merge_session_settings(
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
+    }
+    if let Some(v) = obj.get("context_budget_tokens") {
+        settings.context_budget_tokens = parse_optional_positive_u32(v, "context_budget_tokens")?;
+    }
+    if let Some(v) = obj.get("max_steps") {
+        settings.max_steps = parse_optional_positive_u32(v, "max_steps")?;
     }
     Ok(settings)
 }
@@ -3228,6 +3531,227 @@ impl Service for RpcService {
     ) -> std::result::Result<Value, RpcError> {
         <Self as ConcurrentService>::on_request(self, method, params, StreamWriter::noop()).await
     }
+}
+
+
+fn parse_optional_positive_u32(value: &Value, field: &str) -> std::result::Result<Option<u32>, RpcError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let n = value
+        .as_u64()
+        .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+        .ok_or_else(|| invalid_params(format!("{field} must be a positive integer")))?;
+    Ok(Some(n as u32))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_turn_guards(
+    event: &TurnEvent,
+    tool_calls_seen: &mut usize,
+    max_tool_calls: Option<usize>,
+    max_turn_tokens: Option<usize>,
+    guard_cancel_reason: &mut Option<String>,
+    cancel_rx: &watch::Receiver<bool>,
+    cancel_tx: &watch::Sender<bool>,
+) -> Option<TurnEvent> {
+    match event {
+        TurnEvent::ToolCall { .. } => {
+            *tool_calls_seen += 1;
+            if let Some(limit) = max_tool_calls {
+                if *tool_calls_seen > limit && guard_cancel_reason.is_none() && !*cancel_rx.borrow()
+                {
+                    let reason = format!("max tool calls per turn ({limit}) exceeded");
+                    tracing::warn!(tool_calls_seen = *tool_calls_seen, limit, "{reason}");
+                    *guard_cancel_reason = Some(reason.clone());
+                    let _ = cancel_tx.send(true);
+                    return Some(TurnEvent::Progress {
+                        stage: "step_limit".to_string(),
+                        detail: reason,
+                    });
+                }
+            }
+        }
+        TurnEvent::Usage { usage } => {
+            if let Some(limit) = max_turn_tokens {
+                if usage.total_tokens > limit as u64
+                    && guard_cancel_reason.is_none()
+                    && !*cancel_rx.borrow()
+                {
+                    let reason = format!(
+                        "max turn tokens ({limit}) exceeded (reported {})",
+                        usage.total_tokens
+                    );
+                    tracing::warn!(total_tokens = usage.total_tokens, limit, "{reason}");
+                    *guard_cancel_reason = Some(reason.clone());
+                    let _ = cancel_tx.send(true);
+                    return Some(TurnEvent::Progress {
+                        stage: "token_limit".to_string(),
+                        detail: reason,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Mask common credential patterns (`Bearer ...`, `Basic ...`, `sk-...`,
+/// `api_key=...`, `token=...`) before writing error messages into structured logs.
+pub fn redact_for_log(input: &str) -> String {
+    let mut out = input.to_string();
+    for prefix in [
+        "sk-",
+        "pk-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "AIza",
+        "xoxb-",
+        "AKIA",
+    ] {
+        let mut cursor = 0;
+        while let Some(rel) = out[cursor..].find(prefix) {
+            let start = cursor + rel;
+            let val_start = start + prefix.len();
+            let val_end = out[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
+                .map(|i| val_start + i)
+                .unwrap_or(out.len());
+            if val_end > val_start {
+                out.replace_range(val_start..val_end, "[REDACTED]");
+                cursor = val_start + "[REDACTED]".len();
+            } else {
+                cursor = val_start;
+            }
+        }
+    }
+    for scheme in ["bearer", "basic", "digest", "token"] {
+        out = redact_auth_scheme(&out, scheme);
+    }
+    for key in [
+        "api_key",
+        "apikey",
+        "access_token",
+        "auth_token",
+        "token",
+        "password",
+    ] {
+        out = redact_key_value(&out, key);
+    }
+    out
+}
+
+fn redact_auth_scheme(input: &str, scheme: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        let Some(rel) = lower[idx..].find(scheme) else {
+            out.push_str(&input[idx..]);
+            break;
+        };
+        let pos = idx + rel;
+        let scheme_end = pos + scheme.len();
+        let prev_is_word = pos > 0
+            && input[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let rest = &input[scheme_end..];
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let ws_len = rest.len() - trimmed.len();
+        let before_scheme = input[..pos].trim_end_matches([' ', '\t']);
+        let header_context = scheme != "token" || before_scheme.ends_with(':');
+        if !prev_is_word && header_context && ws_len > 0 && !trimmed.is_empty() {
+            let val_start = scheme_end + ws_len;
+            let val_end = input[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
+                .map(|i| val_start + i)
+                .unwrap_or(input.len());
+            // Do not mask prose after `token` key/value separators like `token = ...` (handled below)
+            // or already redacted values.
+            let first = input[val_start..val_end].chars().next();
+            if val_end > val_start && !matches!(first, Some('=' | ':')) {
+                out.push_str(&input[idx..val_start]);
+                out.push_str("[REDACTED]");
+                idx = val_end;
+                continue;
+            }
+        }
+        out.push_str(&input[idx..scheme_end]);
+        idx = scheme_end;
+    }
+    out
+}
+
+fn redact_key_value(input: &str, key: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        let Some(rel) = lower[idx..].find(key) else {
+            out.push_str(&input[idx..]);
+            break;
+        };
+        let pos = idx + rel;
+        let key_end = pos + key.len();
+        // Require a word boundary before the key so e.g. `total_tokens` is never masked.
+        let prev_is_word = pos > 0
+            && input[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let rest = &input[key_end..];
+        let trimmed = rest.trim_start_matches([' ', '\t', '"', '\'']);
+        let after_ws = key_end + (rest.len() - trimmed.len());
+        if !prev_is_word {
+            if let Some(after_sep) = trimmed.strip_prefix('=').or_else(|| trimmed.strip_prefix(':')) {
+                let after_sep_ws = after_sep.trim_start_matches([' ', '\t']);
+                let quote = after_sep_ws.chars().next().filter(|c| *c == '"' || *c == '\'');
+                let val_start = after_ws
+                    + 1
+                    + (after_sep.len() - after_sep_ws.len())
+                    + quote.map_or(0, char::len_utf8);
+                let val_end = if let Some(q) = quote {
+                    input[val_start..]
+                        .find(q)
+                        .map(|i| val_start + i)
+                        .unwrap_or(input.len())
+                } else {
+                    input[val_start..]
+                        .find(|c: char| {
+                            c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | ']' | '}')
+                        })
+                        .map(|i| val_start + i)
+                        .unwrap_or(input.len())
+                };
+                out.push_str(&input[idx..val_start]);
+                out.push_str("[REDACTED]");
+                idx = val_end;
+                continue;
+            }
+        }
+        out.push_str(&input[idx..key_end]);
+        idx = key_end;
+    }
+    out
+}
+
+/// Initialise structured logging to stderr. Filter via `A2ALL_LOG` (default `info`).
+/// Safe to call more than once. Secrets and full prompts are never logged.
+pub fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("A2ALL_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 #[cfg(test)]
@@ -3916,6 +4440,420 @@ mod tests {
         assert_eq!(usage.total_requests, 2);
         assert_eq!(usage.failed_requests, 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_for_log_masks_secrets() {
+        let raw = "upstream 401: Bearer  eyJhbGciOiJIUzI1NiJ9.abc Bearer\ttabtok99 Authorization: Basic dXNlcjpwYXNz Authorization: Token hdrtok42 sk-live-99999 ghp_secretgh api_key=mysecret \"token\": \"tok123\" token limit total_tokens=42";
+        let redacted = redact_for_log(raw);
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("tabtok99"));
+        assert!(!redacted.contains("dXNlcjpwYXNz"));
+        assert!(!redacted.contains("hdrtok42"));
+        assert!(!redacted.contains("99999"));
+        assert!(!redacted.contains("secretgh"));
+        assert!(!redacted.contains("mysecret"));
+        assert!(!redacted.contains("tok123"));
+        assert!(redacted.contains("token limit"));
+        assert!(redacted.contains("total_tokens=42"));
+    }
+
+    #[tokio::test]
+    async fn context_budget_trims_history_and_emits_notice() {
+        use std::sync::Mutex;
+
+        struct CaptureHarness {
+            seen_history: Arc<Mutex<Vec<Message>>>,
+        }
+        #[async_trait::async_trait]
+        impl Harness for CaptureHarness {
+            fn id(&self) -> &str {
+                "capture"
+            }
+            fn name(&self) -> &str {
+                "capture"
+            }
+            async fn capabilities(&self) -> Result<Vec<a2all_core::HarnessCapability>> {
+                Ok(vec![
+                    a2all_core::HarnessCapability {
+                        name: "run".into(),
+                        supported: true,
+                    },
+                    a2all_core::HarnessCapability {
+                        name: "stream".into(),
+                        supported: true,
+                    },
+                ])
+            }
+            async fn run(&self, _prompt: Message) -> Result<Message> {
+                Ok(Message {
+                    role: "assistant".into(),
+                    content: "ok".into(),
+                })
+            }
+            async fn run_stream(&self, ctx: RunContext) -> Result<TurnOutput> {
+                *self.seen_history.lock().unwrap() = ctx.history;
+                Ok(TurnOutput {
+                    message: Message {
+                        role: "assistant".into(),
+                        content: "ok".into(),
+                    },
+                    usage: None,
+                    cancelled: false,
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dir = temp_dir("ctx-budget");
+        let engine = Engine::default()
+            .with_config_dir(dir.clone())
+            .register(Box::new(CaptureHarness {
+                seen_history: Arc::clone(&seen),
+            }));
+        let sid = engine.store().create_session("budget", "capture").unwrap();
+        engine
+            .store()
+            .update_session_settings(
+                sid,
+                &SessionSettings {
+                    context_budget_tokens: Some(80),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for (role, content) in [
+            ("system", "system rule"),
+            ("user", &"a".repeat(400)),
+            ("assistant", &"b".repeat(400)),
+            ("user", "recent"),
+        ] {
+            engine
+                .store()
+                .append_message(
+                    sid,
+                    &Message {
+                        role: role.into(),
+                        content: content.into(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let events_sink = Arc::clone(&events);
+        let (tx, mut rx) = mpsc::unbounded_channel::<a2all_rpc::Notification>();
+        let collector = tokio::spawn(async move {
+            while let Some(notif) = rx.recv().await {
+                events_sink.lock().unwrap().push(notif.params);
+            }
+        });
+
+        engine
+            .run_turn_stream(
+                StreamTurnRequest {
+                    session_id: Some(sid),
+                    harness_id: Some("capture".into()),
+                    content: Some("now".into()),
+                    ..Default::default()
+                },
+                StreamWriter::new(tx),
+            )
+            .await
+            .expect("turn ok");
+        let _ = collector.await;
+
+        let kept = seen.lock().unwrap().clone();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].role, "system");
+        assert_eq!(kept[1].content, "recent");
+
+        let saw_notice = events.lock().unwrap().iter().any(|p| {
+            p.get("type").and_then(Value::as_str) == Some("progress")
+                && p.get("stage").and_then(Value::as_str) == Some("context_trimmed")
+        });
+        assert!(saw_notice, "expected context_trimmed progress event");
+
+        let activities = engine.store().list_activities(Some(sid), None, 50).unwrap();
+        assert!(activities.iter().any(|a| a.title == "context_trimmed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn max_tool_calls_guard_cancels_turn() {
+        struct ChattyToolsHarness;
+        #[async_trait::async_trait]
+        impl Harness for ChattyToolsHarness {
+            fn id(&self) -> &str {
+                "tools"
+            }
+            fn name(&self) -> &str {
+                "tools"
+            }
+            async fn capabilities(&self) -> Result<Vec<a2all_core::HarnessCapability>> {
+                Ok(vec![a2all_core::HarnessCapability {
+                    name: "stream".into(),
+                    supported: true,
+                }])
+            }
+            async fn run(&self, _prompt: Message) -> Result<Message> {
+                unreachable!()
+            }
+            async fn run_stream(&self, ctx: RunContext) -> Result<TurnOutput> {
+                for i in 0..5 {
+                    let _ = ctx.events.send(TurnEvent::ToolCall {
+                        id: format!("tc-{i}"),
+                        name: "bash".into(),
+                        input: json!({"cmd": "echo hi"}),
+                    });
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    if *ctx.cancel.borrow() {
+                        return Ok(TurnOutput {
+                            message: Message {
+                                role: "assistant".into(),
+                                content: String::new(),
+                            },
+                            usage: None,
+                            cancelled: true,
+                        });
+                    }
+                }
+                Ok(TurnOutput {
+                    message: Message {
+                        role: "assistant".into(),
+                        content: "finished".into(),
+                    },
+                    usage: None,
+                    cancelled: false,
+                })
+            }
+        }
+
+        let dir = temp_dir("step-guard");
+        let engine = Engine::default()
+            .with_config_dir(dir.clone())
+            .with_max_tool_calls(Some(2))
+            .register(Box::new(ChattyToolsHarness));
+        let out = engine
+            .run_turn_stream(
+                StreamTurnRequest {
+                    harness_id: Some("tools".into()),
+                    content: Some("run tools".into()),
+                    ..Default::default()
+                },
+                StreamWriter::noop(),
+            )
+            .await
+            .expect("cancelled turn returns ok");
+        assert!(out.cancelled);
+        let activities = engine
+            .store()
+            .list_activities(Some(out.session_id), None, 50)
+            .unwrap();
+        assert!(activities.iter().any(|a| a.title == "step_limit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn max_turn_tokens_guard_cancels_turn() {
+        struct ExpensiveHarness;
+        #[async_trait::async_trait]
+        impl Harness for ExpensiveHarness {
+            fn id(&self) -> &str {
+                "expensive"
+            }
+            fn name(&self) -> &str {
+                "expensive"
+            }
+            async fn capabilities(&self) -> Result<Vec<a2all_core::HarnessCapability>> {
+                Ok(vec![a2all_core::HarnessCapability {
+                    name: "stream".into(),
+                    supported: true,
+                }])
+            }
+            async fn run(&self, _prompt: Message) -> Result<Message> {
+                unreachable!()
+            }
+            async fn run_stream(&self, ctx: RunContext) -> Result<TurnOutput> {
+                let _ = ctx.events.send(TurnEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: 400,
+                        output_tokens: 200,
+                        total_tokens: 600,
+                        model: Some("test-m".into()),
+                    },
+                });
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(TurnOutput {
+                    message: Message {
+                        role: "assistant".into(),
+                        content: "partial".into(),
+                    },
+                    usage: None,
+                    cancelled: *ctx.cancel.borrow(),
+                })
+            }
+        }
+
+        let dir = temp_dir("tok-guard");
+        let engine = Engine::default()
+            .with_config_dir(dir.clone())
+            .with_max_turn_tokens(Some(500))
+            .register(Box::new(ExpensiveHarness));
+        let out = engine
+            .run_turn_stream(
+                StreamTurnRequest {
+                    harness_id: Some("expensive".into()),
+                    content: Some("spend".into()),
+                    ..Default::default()
+                },
+                StreamWriter::noop(),
+            )
+            .await
+            .expect("cancelled turn returns ok");
+        assert!(out.cancelled);
+        let activities = engine
+            .store()
+            .list_activities(Some(out.session_id), None, 50)
+            .unwrap();
+        assert!(activities.iter().any(|a| a.title == "token_limit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_update_settings_persists_budget_and_max_steps() {
+        let dir = temp_dir("settings-rpc");
+        let engine = Engine::default()
+            .with_config_dir(dir.clone())
+            .with_mock("mock");
+        let svc = RpcService::new(engine);
+        let created = svc
+            .on_request("session.create", &json!({"title": "s"}), StreamWriter::noop())
+            .await
+            .unwrap();
+        let sid = created["id"].as_i64().unwrap();
+
+        let bad = svc
+            .on_request(
+                "session.update_settings",
+                &json!({"session_id": sid, "context_budget_tokens": 0}),
+                StreamWriter::noop(),
+            )
+            .await;
+        assert!(bad.is_err());
+
+        let updated = svc
+            .on_request(
+                "session.update_settings",
+                &json!({"session_id": sid, "context_budget_tokens": 1024, "max_steps": 4}),
+                StreamWriter::noop(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["context_budget_tokens"], 1024);
+        assert_eq!(updated["max_steps"], 4);
+
+        let cleared = svc
+            .on_request(
+                "session.update_settings",
+                &json!({"session_id": sid, "context_budget_tokens": null}),
+                StreamWriter::noop(),
+            )
+            .await
+            .unwrap();
+        assert!(cleared.get("context_budget_tokens").is_none());
+        assert_eq!(cleared["max_steps"], 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn turn_span_and_events_capture_ids_without_secrets_or_prompt() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct SecretErrAndUsageHarness;
+        #[async_trait::async_trait]
+        impl Harness for SecretErrAndUsageHarness {
+            fn id(&self) -> &str {
+                "logtest"
+            }
+            fn name(&self) -> &str {
+                "logtest"
+            }
+            async fn capabilities(&self) -> Result<Vec<a2all_core::HarnessCapability>> {
+                Ok(vec![a2all_core::HarnessCapability {
+                    name: "stream".into(),
+                    supported: true,
+                }])
+            }
+            async fn run(&self, _prompt: Message) -> Result<Message> {
+                unreachable!()
+            }
+            async fn run_stream(&self, ctx: RunContext) -> Result<TurnOutput> {
+                let _ = ctx.events.send(TurnEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: 11,
+                        output_tokens: 7,
+                        total_tokens: 18,
+                        model: Some("demo".into()),
+                    },
+                });
+                Err(CoreError::Harness(
+                    "401 Unauthorized api_key=sk-super-secret-value".into(),
+                ))
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let make_buf = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || BufWriter(Arc::clone(&make_buf)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let dir = temp_dir("log-capture");
+        let engine = Engine::default()
+            .with_config_dir(dir.clone())
+            .register(Box::new(SecretErrAndUsageHarness));
+        let prompt_secret = "UNIQUE_FULL_PROMPT_DO_NOT_LOG_12345";
+        let res = engine
+            .run_turn_stream(
+                StreamTurnRequest {
+                    harness_id: Some("logtest".into()),
+                    content: Some(prompt_secret.into()),
+                    ..Default::default()
+                },
+                StreamWriter::noop(),
+            )
+            .await;
+        assert!(res.is_err());
+
+        let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("session_id="), "missing session_id in: {logged}");
+        assert!(logged.contains("turn_id="), "missing turn_id in: {logged}");
+        assert!(logged.contains("turn started"), "missing turn started in: {logged}");
+        assert!(logged.contains("token usage"), "missing token usage in: {logged}");
+        assert!(logged.contains("provider error"), "missing provider error in: {logged}");
+        assert!(!logged.contains(prompt_secret), "leaked prompt in: {logged}");
+        assert!(
+            !logged.contains("sk-super-secret-value"),
+            "leaked secret in: {logged}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

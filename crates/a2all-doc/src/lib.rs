@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
-const SESSION_COLUMNS: &str = "id, title, harness_id, pinned, archived, trashed_at, created_at, updated_at, model, temperature, max_tokens, system_prompt";
+const SESSION_COLUMNS: &str = "id, title, harness_id, pinned, archived, trashed_at, created_at, updated_at, model, temperature, max_tokens, system_prompt, context_budget_tokens, max_steps";
 
 /// A durable session record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -32,6 +32,10 @@ pub struct Session {
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_budget_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
 }
 
 /// A durable message record within a session.
@@ -127,6 +131,7 @@ impl DocStore {
         let conn =
             Connection::open(path).map_err(|e| Error::Harness(format!("open sqlite: {e}")))?;
         Self::migrate(&conn).map_err(|e| Error::Harness(format!("migrate: {e}")))?;
+        tracing::info!(path = %path.display(), "doc store opened");
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -157,7 +162,9 @@ impl DocStore {
                 system_prompt TEXT,
                 model TEXT,
                 temperature REAL,
-                max_tokens INTEGER
+                max_tokens INTEGER,
+                context_budget_tokens INTEGER,
+                max_steps INTEGER
              );
              CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -207,6 +214,8 @@ impl DocStore {
             ("model", "TEXT"),
             ("temperature", "REAL"),
             ("max_tokens", "INTEGER"),
+            ("context_budget_tokens", "INTEGER"),
+            ("max_steps", "INTEGER"),
         ] {
             ensure_column(conn, "sessions", &session_cols, name, def)?;
         }
@@ -229,7 +238,9 @@ impl DocStore {
             params![title, harness_id],
         )
         .map_err(db_err)?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        tracing::debug!(session_id = id, harness_id, "session created");
+        Ok(id)
     }
 
     /// List all non-trashed sessions, pinned first then ascending by id.
@@ -324,6 +335,7 @@ impl DocStore {
         let deleted = conn
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(db_err)?;
+        tracing::debug!(session_id = id, deleted = (deleted == 1), "session deleted");
         Ok(deleted == 1)
     }
 
@@ -423,8 +435,8 @@ impl DocStore {
             .unwrap_or_else(|| format!("{} (copy)", src.title));
 
         tx.execute(
-            "INSERT INTO sessions (title, harness_id, updated_at, system_prompt, model, temperature, max_tokens)
-             VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5, ?6)",
+            "INSERT INTO sessions (title, harness_id, updated_at, system_prompt, model, temperature, max_tokens, context_budget_tokens, max_steps)
+             VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 new_title,
                 src.harness_id,
@@ -432,6 +444,8 @@ impl DocStore {
                 src.model,
                 src.temperature.map(|v| v as f64),
                 src.max_tokens.map(i64::from),
+                src.context_budget_tokens.map(i64::from),
+                src.max_steps.map(i64::from),
             ],
         )
         .map_err(db_err)?;
@@ -455,13 +469,15 @@ impl DocStore {
         let updated = conn
             .execute(
                 "UPDATE sessions
-                 SET model = ?1, temperature = ?2, max_tokens = ?3, system_prompt = ?4, updated_at = datetime('now')
-                 WHERE id = ?5",
+                 SET model = ?1, temperature = ?2, max_tokens = ?3, system_prompt = ?4, context_budget_tokens = ?5, max_steps = ?6, updated_at = datetime('now')
+                 WHERE id = ?7",
                 params![
                     settings.model,
                     settings.temperature.map(|v| v as f64),
                     settings.max_tokens.map(i64::from),
                     settings.system_prompt,
+                    settings.context_budget_tokens.map(i64::from),
+                    settings.max_steps.map(i64::from),
                     id,
                 ],
             )
@@ -791,6 +807,10 @@ impl DocStore {
         success: bool,
         error: Option<&str>,
     ) -> Result<i64> {
+        tracing::debug!(
+            ?session_id, harness_id, ?model, input_tokens, output_tokens, total_tokens, ?latency_ms, success,
+            "usage recorded"
+        );
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO usage_logs (
@@ -979,6 +999,8 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<Session> {
     let archived: i64 = row.get(4)?;
     let temperature: Option<f64> = row.get(9)?;
     let max_tokens: Option<i64> = row.get(10)?;
+    let context_budget_tokens: Option<i64> = row.get(12)?;
+    let max_steps: Option<i64> = row.get(13)?;
     Ok(Session {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -992,6 +1014,8 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         temperature: temperature.map(|v| v as f32),
         max_tokens: max_tokens.and_then(|v| u32::try_from(v).ok()),
         system_prompt: row.get(11)?,
+        context_budget_tokens: context_budget_tokens.and_then(|v| u32::try_from(v).ok()),
+        max_steps: max_steps.and_then(|v| u32::try_from(v).ok()),
     })
 }
 
@@ -1286,6 +1310,8 @@ mod tests {
                     temperature: Some(0.5),
                     max_tokens: Some(256),
                     system_prompt: Some("sys".into()),
+                    context_budget_tokens: Some(2048),
+                    max_steps: Some(8),
                 }
             )
             .expect("settings"));
@@ -1295,6 +1321,8 @@ mod tests {
         assert_eq!(s.temperature, Some(0.5));
         assert_eq!(s.max_tokens, Some(256));
         assert_eq!(s.system_prompt.as_deref(), Some("sys"));
+        assert_eq!(s.context_budget_tokens, Some(2048));
+        assert_eq!(s.max_steps, Some(8));
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1385,6 +1413,8 @@ mod tests {
                     temperature: Some(0.75),
                     max_tokens: Some(1024),
                     system_prompt: Some("Be brief".into()),
+                    context_budget_tokens: Some(4096),
+                    max_steps: Some(10),
                 },
             )
             .expect("settings");
@@ -1416,6 +1446,8 @@ mod tests {
         assert_eq!(dup_s.title, "Original (copy)");
         assert_eq!(dup_s.model.as_deref(), Some("claude-sonnet"));
         assert_eq!(dup_s.system_prompt.as_deref(), Some("Be brief"));
+        assert_eq!(dup_s.context_budget_tokens, Some(4096));
+        assert_eq!(dup_s.max_steps, Some(10));
         let dup_msgs = store.list_messages(dup).expect("dup msgs");
         assert_eq!(dup_msgs.len(), 2);
         assert_eq!(dup_msgs[1].metadata, Some(json!({"finish": "stop"})));

@@ -43,6 +43,7 @@ fn open_store(db: &Option<String>) -> DocStore {
 
 #[tokio::main]
 async fn main() {
+    a2all_engine::init_logging();
     let args = parse_args();
     let store = open_store(&args.db);
     let engine = build_daemon_engine(store);

@@ -233,6 +233,10 @@ pub struct SessionSettings {
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_budget_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
 }
 
 pub async fn run_harness_check() -> Result<String> {
@@ -506,11 +510,24 @@ mod tests {
         let empty: SessionSettings = serde_json::from_str("{}").expect("defaults");
         assert_eq!(empty, SessionSettings::default());
 
+        let legacy: SessionSettings =
+            serde_json::from_str(r#"{"model":"gpt-4o-mini","temperature":0.5,"max_tokens":128,"system_prompt":"hi"}"#)
+                .expect("legacy json");
+        assert_eq!(legacy.model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(legacy.context_budget_tokens, None);
+        assert_eq!(legacy.max_steps, None);
+
+        let serialized_legacy = serde_json::to_value(&legacy).expect("to_value");
+        assert!(serialized_legacy.get("context_budget_tokens").is_none());
+        assert!(serialized_legacy.get("max_steps").is_none());
+
         let settings = SessionSettings {
             model: Some("gpt-4o-mini".into()),
             temperature: Some(0.25),
             max_tokens: Some(512),
             system_prompt: Some("Helpful".into()),
+            context_budget_tokens: Some(4096),
+            max_steps: Some(12),
         };
         let json = serde_json::to_string(&settings).expect("serialize");
         let parsed: SessionSettings = serde_json::from_str(&json).expect("deserialize");

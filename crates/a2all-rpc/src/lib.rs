@@ -166,6 +166,7 @@ pub trait ConcurrentService: Send + Sync {
 pub async fn serve(listener: UnixListener, service: &mut impl Service) -> io::Result<()> {
     loop {
         let (stream, _addr) = listener.accept().await?;
+        tracing::debug!("rpc connection accepted");
         handle_connection(stream, service).await;
     }
 }
@@ -180,6 +181,7 @@ pub async fn serve_concurrent<S: ConcurrentService + 'static>(
 ) -> io::Result<()> {
     loop {
         let (stream, _addr) = listener.accept().await?;
+        tracing::debug!("rpc connection accepted");
         let svc = Arc::clone(&service);
         tokio::spawn(async move {
             handle_connection_concurrent(stream, svc).await;
@@ -196,7 +198,10 @@ pub async fn handle_connection(stream: UnixStream, service: &mut impl Service) {
         match reader.read_line(&mut line).await {
             Ok(0) => break,
             Ok(_) => {}
-            Err(_) => break,
+            Err(err) => {
+                tracing::debug!(error = %err, "rpc read error");
+                break;
+            }
         }
         if line.trim().is_empty() {
             continue;
@@ -206,7 +211,8 @@ pub async fn handle_connection(stream: UnixStream, service: &mut impl Service) {
             Ok(s) => s,
             Err(_) => break,
         };
-        if write_line(&mut write_half, &json).await.is_err() {
+        if let Err(err) = write_line(&mut write_half, &json).await {
+            tracing::debug!(error = %err, "rpc write error");
             break;
         }
     }
@@ -222,7 +228,8 @@ async fn handle_connection_concurrent<S: ConcurrentService + 'static>(
 
     let writer_task = tokio::spawn(async move {
         while let Some(json) = out_rx.recv().await {
-            if write_line(&mut write_half, &json).await.is_err() {
+            if let Err(err) = write_line(&mut write_half, &json).await {
+                tracing::debug!(error = %err, "rpc write error");
                 break;
             }
         }
@@ -233,7 +240,10 @@ async fn handle_connection_concurrent<S: ConcurrentService + 'static>(
         match reader.read_line(&mut line).await {
             Ok(0) => break,
             Ok(_) => {}
-            Err(_) => break,
+            Err(err) => {
+                tracing::debug!(error = %err, "rpc read error");
+                break;
+            }
         }
         if line.trim().is_empty() {
             continue;
@@ -254,7 +264,19 @@ async fn handle_connection_concurrent<S: ConcurrentService + 'static>(
                     }
                 });
 
-                let result = service.on_request(&req.method, &params, notify).await;
+                let span = tracing::debug_span!("rpc_request", method = %req.method);
+                let result = tracing::Instrument::instrument(
+                    service.on_request(&req.method, &params, notify),
+                    span,
+                )
+                .await;
+                if let Err(err) = &result {
+                    if err.code == INTERNAL_ERROR {
+                        tracing::warn!(method = %req.method, code = err.code, "rpc internal error");
+                    } else {
+                        tracing::debug!(method = %req.method, code = err.code, "rpc request failed");
+                    }
+                }
                 // Wait for notifications emitted before return to be queued ahead of the response.
                 let _ = forward_task.await;
 
@@ -263,10 +285,13 @@ async fn handle_connection_concurrent<S: ConcurrentService + 'static>(
                     Err(err) => Response::fail(req.id, err),
                 }
             }
-            Err(_) => Response::fail(
-                Value::Null,
-                RpcError::new(PARSE_ERROR, "request is not valid JSON"),
-            ),
+            Err(_) => {
+                tracing::warn!("rpc request is not valid JSON");
+                Response::fail(
+                    Value::Null,
+                    RpcError::new(PARSE_ERROR, "request is not valid JSON"),
+                )
+            }
         };
         let json = match serde_json::to_string(&response) {
             Ok(s) => s,
@@ -286,15 +311,28 @@ async fn dispatch_line(line: &str, service: &mut impl Service) -> Response {
     match serde_json::from_str::<Request>(line.trim()) {
         Ok(req) => {
             let params = req.params.unwrap_or(Value::Null);
-            match service.on_request(&req.method, &params).await {
+            let span = tracing::debug_span!("rpc_request", method = %req.method);
+            match tracing::Instrument::instrument(service.on_request(&req.method, &params), span)
+                .await
+            {
                 Ok(result) => Response::ok(req.id, result),
-                Err(err) => Response::fail(req.id, err),
+                Err(err) => {
+                    if err.code == INTERNAL_ERROR {
+                        tracing::warn!(method = %req.method, code = err.code, "rpc internal error");
+                    } else {
+                        tracing::debug!(method = %req.method, code = err.code, "rpc request failed");
+                    }
+                    Response::fail(req.id, err)
+                }
             }
         }
-        Err(_) => Response::fail(
-            Value::Null,
-            RpcError::new(PARSE_ERROR, "request is not valid JSON"),
-        ),
+        Err(_) => {
+            tracing::warn!("rpc request is not valid JSON");
+            Response::fail(
+                Value::Null,
+                RpcError::new(PARSE_ERROR, "request is not valid JSON"),
+            )
+        }
     }
 }
 

@@ -21,13 +21,31 @@ This crate is the daemon backend and CLI client of the a2all system.
   - `RpcService`: implements both `a2all_rpc::ConcurrentService` (for
     concurrent streaming + mid-turn cancel/steer) and legacy `a2all_rpc::Service`
     (delegating with `StreamWriter::noop()`).
-- `main.rs`: `a2all-engine` binary — runs a demo turn or serves the concurrent
-  RPC daemon (`--serve`, `--db <path>`) over a mode-`0600` Unix socket.
+- `context.rs`:
+  - Token estimation (`estimate_tokens`, `estimate_message_tokens`), positive env
+    parsing (`parse_positive_usize`, `env_usize`), and `apply_budget` trimming
+    policy (preserves leading `system` messages—or the first message if none
+    lead—and the most recent message, counting `system_prompt` and prompt tokens).
+- `main.rs`: `a2all-engine` binary — initializes `tracing` via
+  `a2all_engine::init_logging()` (`A2ALL_LOG`, default `info`, stderr) and runs
+  a demo turn or serves the concurrent RPC daemon (`--serve`, `--db <path>`)
+  over a mode-`0600` Unix socket.
 - `cli.rs`: `a2all-cli` binary — streaming JSON-RPC client and interactive
   `chat` REPL with Ctrl+C cancellation and unit-tested argument parsing.
 
 ## Responsibilities
 - Orchestrate agent harnesses concurrently and manage execution/cancellation.
+- Instrument turns with `tracing` `turn` spans (`session_id`, `turn_id`) and
+  events for start, finish, cancel, error, provider errors, and token usage;
+  redact credentials via `redact_for_log` and never log secrets or full prompts.
+- Enforce configurable context budgets (`SessionSettings.context_budget_tokens`,
+  `Engine::with_context_budget`, or `A2ALL_CONTEXT_BUDGET_TOKENS`), emitting a
+  `TurnEvent::Progress { stage: "context_trimmed", .. }` notice and activity.
+- Enforce optional per-turn guards for tool calls
+  (`SessionSettings.max_steps`, `Engine::with_max_tool_calls`, or
+  `A2ALL_MAX_TOOL_CALLS`) and reported total tokens
+  (`Engine::with_max_turn_tokens` or `A2ALL_MAX_TURN_TOKENS`), cancelling the
+  turn and emitting `step_limit` / `token_limit` notices.
 - Route turns by harness *instance* id using honest declared capabilities;
   never emulate steering on drivers where `steer` is `false`.
 - Redact raw `api_key` values in all RPC responses (`has_api_key`,
@@ -49,3 +67,6 @@ This crate is the daemon backend and CLI client of the a2all system.
 - `register_arc(Arc<dyn Harness>)` — register a shared harness handle.
 - `with_plugin(Box<dyn Plugin>)` — extension hooks registered before turns.
 - `with_config_dir(dir)` — override config persistence directory (used in tests).
+- `with_context_budget(tokens)` — override default context budget.
+- `with_max_tool_calls(n)` — override per-turn tool-call limit.
+- `with_max_turn_tokens(n)` — override per-turn reported token limit.

@@ -13,4 +13,4 @@ This crate defines shared interfaces, errors, and common types across all a2all 
 - `HealthStatus`, `ProviderHealth`
 - `ActivityKind` (with `as_str`, `Display`, `FromStr`), `ActivityEntry`
 - `TurnEvent` (tagged with `type`, `snake_case`)
-- `SessionSettings`
+- `SessionSettings` (includes optional `context_budget_tokens` and `max_steps`, `serde(default, skip_serializing_if = "Option::is_none")`)
