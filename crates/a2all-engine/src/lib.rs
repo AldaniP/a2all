@@ -3597,8 +3597,9 @@ fn check_turn_guards(
     None
 }
 
-/// Mask common credential patterns (`Bearer ...`, `Basic ...`, `sk-...`,
-/// `api_key=...`, `token=...`) before writing error messages into structured logs.
+/// Mask common credential patterns (`Bearer ...`, `Basic ...`, `Digest ...`,
+/// `sk-...`, `api_key=...`, `x-api-key: ...`, `secret=...`, `token=...`) before
+/// writing error messages into structured logs.
 pub fn redact_for_log(input: &str) -> String {
     let mut out = input.to_string();
     for prefix in [
@@ -3607,40 +3608,87 @@ pub fn redact_for_log(input: &str) -> String {
         "ghp_",
         "gho_",
         "github_pat_",
-        "AIza",
+        "aiza",
         "xoxb-",
-        "AKIA",
+        "akia",
     ] {
-        let mut cursor = 0;
-        while let Some(rel) = out[cursor..].find(prefix) {
-            let start = cursor + rel;
-            let val_start = start + prefix.len();
-            let val_end = out[val_start..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
-                })
-                .map(|i| val_start + i)
-                .unwrap_or(out.len());
-            if val_end > val_start {
-                out.replace_range(val_start..val_end, "[REDACTED]");
-                cursor = val_start + "[REDACTED]".len();
-            } else {
-                cursor = val_start;
-            }
-        }
+        out = redact_prefix(&out, prefix);
     }
-    for scheme in ["bearer", "basic", "digest", "token"] {
+    for scheme in ["bearer", "basic", "digest", "aws4-hmac-sha256", "token"] {
         out = redact_auth_scheme(&out, scheme);
     }
     for key in [
+        "x-api-key",
         "api_key",
+        "api-key",
         "apikey",
         "access_token",
         "auth_token",
+        "client_secret",
+        "secret",
         "token",
         "password",
+        "passwd",
+        "authorization",
     ] {
         out = redact_key_value(&out, key);
+    }
+    out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn find_closing_quote(s: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn redact_prefix(input: &str, prefix: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        let Some(rel) = lower[idx..].find(prefix) else {
+            out.push_str(&input[idx..]);
+            break;
+        };
+        let start = idx + rel;
+        let val_start = start + prefix.len();
+        let prev_is_word = start > 0 && input[..start].chars().next_back().is_some_and(is_word_char);
+        if prev_is_word {
+            out.push_str(&input[idx..val_start]);
+            idx = val_start;
+            continue;
+        }
+        let val_end = input[val_start..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+            })
+            .map(|i| val_start + i)
+            .unwrap_or(input.len());
+        if val_end > val_start {
+            out.push_str(&input[idx..val_start]);
+            out.push_str("[REDACTED]");
+            idx = val_end;
+        } else {
+            out.push_str(&input[idx..val_start]);
+            idx = val_start;
+        }
     }
     out
 }
@@ -3656,11 +3704,7 @@ fn redact_auth_scheme(input: &str, scheme: &str) -> String {
         };
         let pos = idx + rel;
         let scheme_end = pos + scheme.len();
-        let prev_is_word = pos > 0
-            && input[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let prev_is_word = pos > 0 && input[..pos].chars().next_back().is_some_and(is_word_char);
         let rest = &input[scheme_end..];
         let trimmed = rest.trim_start_matches([' ', '\t']);
         let ws_len = rest.len() - trimmed.len();
@@ -3668,19 +3712,32 @@ fn redact_auth_scheme(input: &str, scheme: &str) -> String {
         let header_context = scheme != "token" || before_scheme.ends_with(':');
         if !prev_is_word && header_context && ws_len > 0 && !trimmed.is_empty() {
             let val_start = scheme_end + ws_len;
-            let val_end = input[val_start..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
-                })
-                .map(|i| val_start + i)
-                .unwrap_or(input.len());
-            // Do not mask prose after `token` key/value separators like `token = ...` (handled below)
-            // or already redacted values.
-            let first = input[val_start..val_end].chars().next();
-            if val_end > val_start && !matches!(first, Some('=' | ':')) {
-                out.push_str(&input[idx..val_start]);
+            let (mask_start, mask_end) = if matches!(scheme, "digest" | "aws4-hmac-sha256") {
+                let end = input[val_start..]
+                    .find(['\r', '\n', ';', '}', ')'])
+                    .map(|i| val_start + i)
+                    .unwrap_or(input.len());
+                (val_start, end)
+            } else if let Some(q) = input[val_start..].chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let inner_start = val_start + q.len_utf8();
+                let inner_end = find_closing_quote(&input[inner_start..], q)
+                    .map(|i| inner_start + i)
+                    .unwrap_or(input.len());
+                (inner_start, inner_end)
+            } else {
+                let end = input[val_start..]
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                    })
+                    .map(|i| val_start + i)
+                    .unwrap_or(input.len());
+                (val_start, end)
+            };
+            let first = input[mask_start..mask_end].chars().next();
+            if mask_end > mask_start && !matches!(first, Some('=' | ':')) {
+                out.push_str(&input[idx..mask_start]);
                 out.push_str("[REDACTED]");
-                idx = val_end;
+                idx = mask_end;
                 continue;
             }
         }
@@ -3688,6 +3745,23 @@ fn redact_auth_scheme(input: &str, scheme: &str) -> String {
         idx = scheme_end;
     }
     out
+}
+
+fn is_redacted_auth_value(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    for scheme in ["bearer", "basic", "digest", "aws4-hmac-sha256", "token"] {
+        if let Some(rest) = lower.strip_prefix(scheme) {
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            if trimmed.len() < rest.len()
+                && (trimmed.starts_with("[redacted]")
+                    || trimmed.starts_with("\"[redacted]\"")
+                    || trimmed.starts_with("'[redacted]'"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn redact_key_value(input: &str, key: &str) -> String {
@@ -3702,11 +3776,7 @@ fn redact_key_value(input: &str, key: &str) -> String {
         let pos = idx + rel;
         let key_end = pos + key.len();
         // Require a word boundary before the key so e.g. `total_tokens` is never masked.
-        let prev_is_word = pos > 0
-            && input[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let prev_is_word = pos > 0 && input[..pos].chars().next_back().is_some_and(is_word_char);
         let rest = &input[key_end..];
         let trimmed = rest.trim_start_matches([' ', '\t', '"', '\'']);
         let after_ws = key_end + (rest.len() - trimmed.len());
@@ -3718,9 +3788,18 @@ fn redact_key_value(input: &str, key: &str) -> String {
                     + 1
                     + (after_sep.len() - after_sep_ws.len())
                     + quote.map_or(0, char::len_utf8);
+                if key == "authorization" && quote.is_none() && is_redacted_auth_value(&input[val_start..]) {
+                    out.push_str(&input[idx..val_start]);
+                    idx = val_start;
+                    continue;
+                }
                 let val_end = if let Some(q) = quote {
+                    find_closing_quote(&input[val_start..], q)
+                        .map(|i| val_start + i)
+                        .unwrap_or(input.len())
+                } else if key == "authorization" {
                     input[val_start..]
-                        .find(q)
+                        .find(['\r', '\n', ';', '}', ')'])
                         .map(|i| val_start + i)
                         .unwrap_or(input.len())
                 } else {
@@ -3731,10 +3810,12 @@ fn redact_key_value(input: &str, key: &str) -> String {
                         .map(|i| val_start + i)
                         .unwrap_or(input.len())
                 };
-                out.push_str(&input[idx..val_start]);
-                out.push_str("[REDACTED]");
-                idx = val_end;
-                continue;
+                if val_end > val_start {
+                    out.push_str(&input[idx..val_start]);
+                    out.push_str("[REDACTED]");
+                    idx = val_end;
+                    continue;
+                }
             }
         }
         out.push_str(&input[idx..key_end]);
@@ -4445,18 +4526,44 @@ mod tests {
 
     #[test]
     fn redact_for_log_masks_secrets() {
-        let raw = "upstream 401: Bearer  eyJhbGciOiJIUzI1NiJ9.abc Bearer\ttabtok99 Authorization: Basic dXNlcjpwYXNz Authorization: Token hdrtok42 sk-live-99999 ghp_secretgh api_key=mysecret \"token\": \"tok123\" token limit total_tokens=42";
+        let raw = "task-failed disk-full ask-user upstream 401: Bearer  eyJhbGciOiJIUzI1NiJ9.abc Bearer\ttabtok99 Authorization: Basic dXNlcjpwYXNz Authorization: Token hdrtok42 sk-live-99999 ghp_secretgh akia1234567890 aizaSyAbc123 api_key=mysecret \"token\": \"tok123\" token limit total_tokens=42";
         let redacted = redact_for_log(raw);
+        assert!(redacted.contains("task-failed"));
+        assert!(redacted.contains("disk-full"));
+        assert!(redacted.contains("ask-user"));
         assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
         assert!(!redacted.contains("tabtok99"));
         assert!(!redacted.contains("dXNlcjpwYXNz"));
         assert!(!redacted.contains("hdrtok42"));
         assert!(!redacted.contains("99999"));
         assert!(!redacted.contains("secretgh"));
+        assert!(!redacted.contains("1234567890"));
+        assert!(!redacted.contains("SyAbc123"));
         assert!(!redacted.contains("mysecret"));
         assert!(!redacted.contains("tok123"));
         assert!(redacted.contains("token limit"));
         assert!(redacted.contains("total_tokens=42"));
+
+        let digest = redact_for_log("Authorization: Digest username=\"alice\", response=\"deadbeef\"");
+        assert!(!digest.contains("alice"));
+        assert!(!digest.contains("deadbeef"));
+
+        let quoted_bearer = redact_for_log("Authorization: Bearer \"tok12345\"");
+        assert!(!quoted_bearer.contains("tok12345"));
+
+        let custom_auth = redact_for_log("Authorization: CustomScheme customsec99");
+        assert!(!custom_auth.contains("customsec99"));
+
+        let extra_keys = redact_for_log("x-api-key: xkey77 client_secret=csec88 secret=topsec11 passwd=pw99");
+        assert!(!extra_keys.contains("xkey77"));
+        assert!(!extra_keys.contains("csec88"));
+        assert!(!extra_keys.contains("topsec11"));
+        assert!(!extra_keys.contains("pw99"));
+
+        let escaped = redact_for_log(r#"{"api_key": "abc\"def123", "ok": true}"#);
+        assert!(!escaped.contains("abc"));
+        assert!(!escaped.contains("def123"));
+        assert!(escaped.contains(r#""ok": true"#));
     }
 
     #[tokio::test]
