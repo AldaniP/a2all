@@ -1824,7 +1824,34 @@ pub async fn root_handler() -> Html<&'static str> {
     Html(include_str!("../dist/index.html"))
 }
 
+fn font_asset(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "font-inter-latin.woff2" => include_bytes!("../dist/assets/fonts/inter-latin.woff2"),
+        "font-jetbrains-mono-latin.woff2" => {
+            include_bytes!("../dist/assets/fonts/jetbrains-mono-latin.woff2")
+        }
+        "font-space-grotesk-latin.woff2" => {
+            include_bytes!("../dist/assets/fonts/space-grotesk-latin.woff2")
+        }
+        _ => return None,
+    })
+}
+
 pub async fn asset_handler(Path(name): Path<String>) -> Response {
+    if let Some(bytes) = font_asset(&name) {
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("font/woff2")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
     let body = match name.as_str() {
         "nav-grid-active.svg" => include_str!("../dist/assets/nav-grid-active.svg"),
         "nav-grid.svg" => include_str!("../dist/assets/nav-grid.svg"),
@@ -2500,5 +2527,108 @@ mod tests {
         std::env::remove_var("A2ALL_GUI_TOKEN");
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serves_bundled_fonts_publicly_with_immutable_cache() {
+        let _guard = ENV_LOCK.lock().await;
+        std::env::set_var("A2ALL_GUI_TOKEN", "top-secret");
+        let dir = temp_dir("fonts");
+        let state = AppState::new(dir.join("missing.sock")).with_workspace_root(dir.clone());
+        let (base, server) = spawn_gui_server(state).await;
+        let client = reqwest::Client::new();
+
+        for name in [
+            "font-inter-latin.woff2",
+            "font-jetbrains-mono-latin.woff2",
+            "font-space-grotesk-latin.woff2",
+        ] {
+            let resp = client
+                .get(format!("{base}/assets/{name}"))
+                .send()
+                .await
+                .expect("font request");
+            assert_eq!(resp.status(), StatusCode::OK, "{name}");
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "font/woff2");
+            let cache = resp.headers()[header::CACHE_CONTROL].to_str().unwrap();
+            assert!(cache.contains("immutable"), "{name}: {cache}");
+            let body = resp.bytes().await.expect("font body");
+            assert_eq!(&body[..4], b"wOF2", "{name} is not woff2");
+        }
+        let missing = client
+            .get(format!("{base}/assets/font-nope.woff2"))
+            .send()
+            .await
+            .expect("missing font");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        // Traversal / unknown asset names stay 404.
+        let traversal = client
+            .get(format!("{base}/assets/..%2Fsrc%2Fmain.rs"))
+            .send()
+            .await
+            .expect("traversal asset");
+        assert_eq!(traversal.status(), StatusCode::NOT_FOUND);
+
+        // Root HTML and assets remain public even with a missing or wrong token,
+        // while /api/* stays strictly token-gated.
+        let root = client.get(format!("{base}/")).send().await.expect("root");
+        assert_eq!(root.status(), StatusCode::OK);
+        let font_with_bad_token = client
+            .get(format!("{base}/assets/font-inter-latin.woff2"))
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .expect("font bad token");
+        assert_eq!(font_with_bad_token.status(), StatusCode::OK);
+
+        let api_unauth = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("api unauth");
+        assert_eq!(api_unauth.status(), StatusCode::UNAUTHORIZED);
+        let api_wrong = client
+            .get(format!("{base}/api/status"))
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .expect("api wrong token");
+        assert_eq!(api_wrong.status(), StatusCode::UNAUTHORIZED);
+
+        std::env::remove_var("A2ALL_GUI_TOKEN");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_html_bundles_fonts_without_google_fonts() {
+        let html = include_str!("../dist/index.html");
+        assert!(!html.contains("fonts.googleapis.com"));
+        assert!(!html.contains("fonts.gstatic.com"));
+        for f in [
+            "font-inter-latin",
+            "font-jetbrains-mono-latin",
+            "font-space-grotesk-latin",
+        ] {
+            assert!(html.contains(f), "missing @font-face for {f}");
+        }
+        assert!(html.contains("font-display: swap"));
+        assert!(html.contains("prefers-reduced-motion"));
+        assert!(html.contains(r#"id="recoveryBanner" role="alert""#));
+        assert!(html.contains(".palette-input-wrap:focus-within"));
+        assert!(html.contains(".browser-url-input:focus-within"));
+        assert!(html.contains(r#"id="sidebarPaletteBtn" title="Palet perintah (⌘K)" aria-label="#));
+        for nav in [
+            "Workspace (⌘1)",
+            "Dispatch (⌘2)",
+            "Live Canvas (⌘3)",
+            "Agent Hub (⌘4)",
+            "Koneksi (⌘5)",
+        ] {
+            assert!(
+                html.contains(&format!(r#"aria-label="{nav}""#)),
+                "missing nav aria-label {nav}"
+            );
+        }
     }
 }

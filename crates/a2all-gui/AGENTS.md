@@ -6,7 +6,8 @@ This crate is the modern web dashboard for the a2all engine.
 - `src/lib.rs`: axum router (`router`, `serve`) + `A2ALL_GUI_TOKEN` bearer auth middleware for `/api/*`.
 - `src/api.rs`: HTTP/SSE endpoints backed by per-request `a2all-rpc` Unix socket connections, safe workspace file browsing/attachment reads, provider config sanitization, SemVer update checks (`is_newer_version`), and integration tests.
 - `src/main.rs`: `a2all-gui` binary (`--addr`, `--rpc`, `--workspace`); starts in recovery mode even if the engine socket is unreachable at boot.
-- `dist/index.html`: embedded single-page app served at `/`.
+- `dist/index.html`: embedded single-page app served at `/` (accessible focus-visible / focus-within rings, `aria-label`s on icon/symbol and nav buttons, `role="alert"` on error banner and inline load errors, `prefers-reduced-motion`, DOM-ordered `<nav>` tab flow).
+- `dist/assets/fonts/*.woff2` (+ `OFL-*.txt` licenses): bundled latin-subset Inter (400–700 variable), JetBrains Mono (400–500 variable), Space Grotesk (700); served publicly at `GET /assets/font-{inter,jetbrains-mono,space-grotesk}-latin.woff2` as `font/woff2` with `public, max-age=31536000, immutable`. `index.html` declares matching `@font-face` rules (`font-display: swap`); there is no Google Fonts dependency.
 - `dist/assets/*.svg`: verbatim Figma SVG icons embedded via `include_str!` and served publicly at `GET /assets/{name}` (outside `/api/*` bearer auth).
 
 ## HTTP / SSE Endpoints (under `/api/*`)
