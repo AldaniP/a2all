@@ -490,17 +490,38 @@ pub fn redact_secrets(input: &str) -> String {
             while j < lower.len() && lower[j] == b' ' {
                 j += 1;
             }
-            if j < lower.len() && matches!(lower[j], b'"' | b'\'') {
+            let quote = if j < lower.len() && matches!(lower[j], b'"' | b'\'') {
+                let q = lower[j];
                 j += 1;
-            }
+                Some(q)
+            } else {
+                None
+            };
             let vstart = j;
-            while j < lower.len()
-                && !lower[j].is_ascii_whitespace()
-                && !matches!(lower[j], b'"' | b'\'' | b',' | b';' | b'&' | b'}' | b')')
-            {
-                j += 1;
+            if let Some(q) = quote {
+                while j < lower.len() && lower[j] != q {
+                    if lower[j] == b'\\' && lower.get(j + 1).is_some_and(|b| *b == q || *b == b'\\')
+                    {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                }
+            } else {
+                while j < lower.len()
+                    && !lower[j].is_ascii_whitespace()
+                    && !matches!(lower[j], b'"' | b'\'' | b',' | b';' | b'&' | b'}' | b')')
+                {
+                    j += 1;
+                }
             }
-            if j == vstart || lower[vstart..j].starts_with(MASK.to_ascii_lowercase().as_bytes()) {
+            let mask_lower = MASK.to_ascii_lowercase();
+            let bearer_mask = format!("bearer {mask_lower}");
+            if j == vstart
+                || &lower[vstart..j] == mask_lower.as_bytes()
+                || &lower[vstart..j] == bearer_mask.as_bytes()
+                || (quote.is_none() && lower[vstart..].starts_with(bearer_mask.as_bytes()))
+            {
                 return None;
             }
             // keep the original prefix up to the value
@@ -874,11 +895,11 @@ mod tests {
         let r = redact_secrets("key sk-abcdefghijklmnopqrstuvwx and more");
         assert_eq!(r, "key [REDACTED] and more");
         let r = redact_secrets("Authorization: Bearer abcdef1234567890XYZ");
-        assert!(!r.contains("abcdef1234567890"), "{r}");
+        assert_eq!(r, "Authorization: Bearer [REDACTED]");
         let r = redact_secrets("API_KEY=hunter2hunter2 next");
         assert_eq!(r, "API_KEY=[REDACTED] next");
         let r = redact_secrets(r#"{"password": "p@ss w0rd", "user": "bob"}"#);
-        assert!(!r.contains("p@ss") && r.contains("bob"), "{r}");
+        assert_eq!(r, r#"{"password": "[REDACTED]", "user": "bob"}"#);
         let r = redact_secrets("token ghp_abcdefghijklmnopqrstuvwxyz123456");
         assert!(!r.contains("ghp_abc"), "{r}");
         assert_eq!(
