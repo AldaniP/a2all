@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, watch, Mutex};
 pub mod acp;
 pub mod claude_code;
 pub mod openai_compatible;
+pub(crate) mod proc;
 
 pub use acp::{drive_session, drive_session_stream, AcpConfig, AcpDriver};
 pub use claude_code::{parse_stream_event, parse_stream_json, ClaudeCodeConfig, ClaudeCodeDriver};
@@ -391,11 +392,6 @@ impl Harness for MockHarness {
             cancelled: false,
         })
     }
-
-    async fn steer(&self, prompt: Message) -> Result<()> {
-        *self.last_prompt.lock().unwrap() = Some(prompt.clone());
-        Ok(())
-    }
 }
 
 /// Deterministic in-memory harness that genuinely supports mid-turn steering.
@@ -621,12 +617,13 @@ mod tests {
     #[tokio::test]
     async fn mock_harness_steering() {
         let h = MockHarness::new("mock-2");
-        h.steer(Message {
-            role: "user".into(),
-            content: "stop".into(),
-        })
-        .await
-        .expect("steer succeeds");
+        let res = h
+            .steer(Message {
+                role: "user".into(),
+                content: "stop".into(),
+            })
+            .await;
+        assert!(res.is_err(), "steer must fail when capability is false");
     }
 
     #[tokio::test]

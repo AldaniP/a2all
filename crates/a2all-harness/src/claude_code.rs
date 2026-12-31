@@ -8,7 +8,7 @@ use a2all_core::{
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncReadExt, BufReader};
 
 use crate::{
     find_executable, format_prompt_with_attachments, wait_cancelled, Harness, RunContext,
@@ -147,10 +147,21 @@ impl Harness for ClaudeCodeDriver {
         if let Some(cwd) = &self.config.cwd {
             cmd.current_dir(cwd);
         }
-        let output = cmd
-            .output()
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        crate::proc::configure_group(&mut cmd);
+        let child = cmd
+            .spawn()
+            .map_err(|e| Error::Harness(format!("spawn {}: {e}", self.config.binary)))?;
+        // Kills the whole process group if this future is dropped.
+        let mut guard = crate::proc::GroupGuard::new(&child);
+        let output = child
+            .wait_with_output()
             .await
             .map_err(|e| Error::Harness(format!("spawn {}: {e}", self.config.binary)))?;
+        guard.disarm();
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::Harness(format!(
@@ -173,6 +184,7 @@ impl Harness for ClaudeCodeDriver {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        crate::proc::configure_group(&mut cmd);
         if let Some(cwd) = &self.config.cwd {
             cmd.current_dir(cwd);
         }
@@ -180,6 +192,8 @@ impl Harness for ClaudeCodeDriver {
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Harness(format!("spawn {}: {e}", self.config.binary)))?;
+        // Kills the whole process group on drop/cancel/timeout.
+        let mut guard = crate::proc::GroupGuard::new(&child);
 
         let stdout = child
             .stdout
@@ -195,7 +209,7 @@ impl Harness for ClaudeCodeDriver {
         });
 
         let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
+        let mut line_buf: Vec<u8> = Vec::new();
         let mut saw_stream_delta = false;
         let mut saw_stream_thinking = false;
         let mut streamed_text = String::new();
@@ -206,7 +220,6 @@ impl Harness for ClaudeCodeDriver {
         let deadline = turn_timeout().map(|d| tokio::time::Instant::now() + d);
 
         loop {
-            line.clear();
             let read_res = tokio::select! {
                 biased;
                 _ = async {
@@ -215,8 +228,7 @@ impl Harness for ClaudeCodeDriver {
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    crate::proc::kill_and_reap(&mut guard, &mut child).await;
                     stderr_task.abort();
                     return Err(Error::Harness(format!(
                         "{} turn timed out (A2ALL_TURN_TIMEOUT_SECS)",
@@ -224,8 +236,7 @@ impl Harness for ClaudeCodeDriver {
                     )));
                 }
                 _ = wait_cancelled(&mut ctx.cancel) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    crate::proc::kill_and_reap(&mut guard, &mut child).await;
                     stderr_task.abort();
                     let _ = ctx.events.send(TurnEvent::Cancelled {
                         reason: "cancelled by user".into(),
@@ -244,14 +255,27 @@ impl Harness for ClaudeCodeDriver {
                         cancelled: true,
                     });
                 }
-                res = reader.read_line(&mut line) => res,
+                res = crate::proc::read_line_bounded(&mut reader, &mut line_buf, crate::proc::MAX_LINE_BYTES) => res,
             };
 
-            let n = read_res
-                .map_err(|e| Error::Harness(format!("read {} stdout: {e}", self.config.binary)))?;
-            if n == 0 {
-                break;
+            let outcome = match read_res {
+                Ok(o) => o,
+                Err(e) => {
+                    crate::proc::kill_and_reap(&mut guard, &mut child).await;
+                    stderr_task.abort();
+                    return Err(Error::Harness(format!(
+                        "read {} stdout: {e}",
+                        self.config.binary
+                    )));
+                }
+            };
+            match outcome {
+                crate::proc::BoundedLine::Eof => break,
+                // Oversized line: skipped without buffering it.
+                crate::proc::BoundedLine::TooLong => continue,
+                crate::proc::BoundedLine::Line => {}
             }
+            let line = String::from_utf8_lossy(&line_buf);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -309,6 +333,7 @@ impl Harness for ClaudeCodeDriver {
             .wait()
             .await
             .map_err(|e| Error::Harness(format!("wait {}: {e}", self.config.binary)))?;
+        guard.disarm();
         let stderr = stderr_task.await.unwrap_or_default();
 
         if !status.success() {

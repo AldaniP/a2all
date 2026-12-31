@@ -25,9 +25,10 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error as ThisError;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
+use crate::proc::{read_line_bounded, BoundedLine, MAX_LINE_BYTES};
 use crate::{
     find_executable, format_prompt_with_attachments, wait_cancelled, Harness, RunContext,
     TurnOutput,
@@ -101,12 +102,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AcpClient<R, W> {
         self.writer.flush().await?;
 
         loop {
-            let mut buf = String::new();
-            let n = self.reader.read_line(&mut buf).await?;
-            if n == 0 {
-                return Err(AcpError::Closed);
+            let mut buf: Vec<u8> = Vec::new();
+            match read_line_bounded(&mut self.reader, &mut buf, MAX_LINE_BYTES).await? {
+                BoundedLine::Eof => return Err(AcpError::Closed),
+                BoundedLine::TooLong => {
+                    return Err(AcpError::Malformed("agent line too long".into()))
+                }
+                BoundedLine::Line => {}
             }
-            let line = buf.trim();
+            let text = String::from_utf8_lossy(&buf);
+            let line = text.trim();
             if line.is_empty() {
                 continue;
             }
@@ -156,19 +161,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AcpClient<R, W> {
         self.writer.flush().await?;
 
         loop {
-            let mut buf = String::new();
+            let mut buf: Vec<u8> = Vec::new();
             let read_res = tokio::select! {
                 biased;
                 _ = wait_cancelled(cancel) => {
                     return Err(AcpError::Cancelled);
                 }
-                res = self.reader.read_line(&mut buf) => res,
+                res = read_line_bounded(&mut self.reader, &mut buf, MAX_LINE_BYTES) => res,
             };
-            let n = read_res?;
-            if n == 0 {
-                return Err(AcpError::Closed);
+            match read_res? {
+                BoundedLine::Eof => return Err(AcpError::Closed),
+                BoundedLine::TooLong => {
+                    return Err(AcpError::Malformed("agent line too long".into()))
+                }
+                BoundedLine::Line => {}
             }
-            let line = buf.trim();
+            let text = String::from_utf8_lossy(&buf);
+            let line = text.trim();
             if line.is_empty() {
                 continue;
             }
@@ -685,10 +694,13 @@ impl Harness for AcpDriver {
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::null());
+        cmd.kill_on_drop(true);
+        crate::proc::configure_group(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Harness(format!("spawn {}: {e}", self.config.command)))?;
+        let mut guard = crate::proc::GroupGuard::new(&child);
 
         let stdin = child
             .stdin
@@ -710,8 +722,7 @@ impl Harness for AcpDriver {
         };
 
         // Always reap the child so we don't leave zombies.
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        crate::proc::kill_and_reap(&mut guard, &mut child).await;
 
         result.map_err(|e| Error::Harness(format!("acp session failed: {e}")))
     }
@@ -731,10 +742,12 @@ impl Harness for AcpDriver {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        crate::proc::configure_group(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Harness(format!("spawn {}: {e}", self.config.command)))?;
+        let mut guard = crate::proc::GroupGuard::new(&child);
 
         let stdin = child
             .stdin
@@ -774,8 +787,7 @@ impl Harness for AcpDriver {
         if matches!(&result, Ok(out) if out.cancelled) {
             let _ = tokio::time::timeout(Duration::from_millis(150), child.wait()).await;
         }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        crate::proc::kill_and_reap(&mut guard, &mut child).await;
         let stderr = stderr_task.await.unwrap_or_default();
 
         match result {

@@ -7,6 +7,7 @@ edition = "2021"
 a2all-core = { path = "../a2all-core" }
 a2all-rpc = { path = "../a2all-rpc" }
 thiserror = "2.0"
+libc = "0.2"
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
