@@ -6,6 +6,8 @@
 //! extend behavior (logging, filtering, custom tooling) without modifying
 //! the core.
 
+pub mod permission;
+
 use a2all_core::Message;
 use async_trait::async_trait;
 use std::collections::BTreeMap;
