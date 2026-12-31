@@ -106,28 +106,104 @@ impl Run {
     }
 }
 
+fn is_etxtbsy(res: &a2all_core::Result<TurnOutput>) -> bool {
+    matches!(res, Err(e) if {
+        let s = e.to_string();
+        s.contains("Text file busy") || s.contains("os error 26")
+    })
+}
+
 async fn run(h: &dyn Harness, cancel_after: Option<Duration>, precancel: bool) -> Run {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let (ctx_tx, ctx_rx) = watch::channel(precancel);
-    let ctx = make_ctx(tx, ctx_rx);
-    let canceller = cancel_after.map(|d| {
-        tokio::spawn(async move {
-            tokio::time::sleep(d).await;
-            let _ = ctx_tx.send(true);
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        })
-    });
-    let res = tokio::time::timeout(Duration::from_secs(30), h.run_stream(ctx))
-        .await
-        .expect("run_stream hung");
-    if let Some(task) = canceller {
-        task.abort();
+    for attempt in 0..10 {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (ctx_tx, ctx_rx) = watch::channel(precancel);
+        let ctx = make_ctx(tx, ctx_rx);
+        let canceller = cancel_after.map(|d| {
+            tokio::spawn(async move {
+                tokio::time::sleep(d).await;
+                let _ = ctx_tx.send(true);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            })
+        });
+        let res = tokio::time::timeout(Duration::from_secs(30), h.run_stream(ctx))
+            .await
+            .expect("run_stream hung");
+        if let Some(task) = canceller {
+            task.abort();
+        }
+        if is_etxtbsy(&res) && attempt < 9 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
+        let mut events = vec![];
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        return Run { res, events };
     }
-    let mut events = vec![];
-    while let Ok(e) = rx.try_recv() {
-        events.push(e);
+    unreachable!()
+}
+
+async fn run_cancel_after_pid(h: &dyn Harness, d: &Path) -> Run {
+    for attempt in 0..10 {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let fut = h.run_stream(make_ctx(tx, cancel_rx));
+        tokio::pin!(fut);
+        let pid = read_pid(d);
+        tokio::pin!(pid);
+        let res = tokio::select! {
+            r = &mut fut => {
+                if is_etxtbsy(&r) && attempt < 9 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                panic!("{} exited before writing pid: {r:?}", h.id());
+            }
+            gc_pid = &mut pid => {
+                assert!(alive(gc_pid), "{}: grandchild should be running", h.id());
+                let _ = cancel_tx.send(true);
+                let r = tokio::time::timeout(Duration::from_secs(30), &mut fut)
+                    .await
+                    .expect("run_stream hung after cancel");
+                assert_dies(gc_pid).await;
+                r
+            }
+        };
+        let mut events = vec![];
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        return Run { res, events };
     }
-    Run { res, events }
+    unreachable!()
+}
+
+async fn run_drop_after_pid(h: &dyn Harness, d: &Path) {
+    for attempt in 0..10 {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_ctx_tx, cancel) = watch::channel(false);
+        let gc_pid = {
+            let fut = h.run_stream(make_ctx(tx, cancel));
+            tokio::pin!(fut);
+            let pid = read_pid(d);
+            tokio::pin!(pid);
+            tokio::select! {
+                r = &mut fut => {
+                    if is_etxtbsy(&r) && attempt < 9 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    panic!("{} exited before writing pid: {r:?}", h.id());
+                }
+                p = &mut pid => p,
+            }
+            // `fut` is dropped here while child + grandchild are running.
+        };
+        assert_dies(gc_pid).await;
+        return;
+    }
+    unreachable!()
 }
 
 fn alive(pid: u32) -> bool {
@@ -233,28 +309,7 @@ async fn cancel_emits_cancelled_exactly_once() {
     let (cc, _s1) = claude(&format!("{}\nwait", spawn_grandchild(d1.path())));
     let (ac, _s2) = acp(&format!("{}\nwait", spawn_grandchild(d2.path())));
     for (h, d) in [(&cc as &dyn Harness, &d1), (&ac as &dyn Harness, &d2)] {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let ctx = make_ctx(tx, cancel_rx);
-        let task = async { h.run_stream(ctx).await };
-        tokio::pin!(task);
-        let res = tokio::select! {
-            r = &mut task => r,
-            pid = read_pid(d.path()) => {
-                assert!(alive(pid), "{}: grandchild should be running", h.id());
-                let _ = cancel_tx.send(true);
-                let r = tokio::time::timeout(Duration::from_secs(30), &mut task)
-                    .await
-                    .expect("run_stream hung after cancel");
-                assert_dies(pid).await;
-                r
-            }
-        };
-        let mut events = vec![];
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
-        let r = Run { res, events };
+        let r = run_cancel_after_pid(h, d.path()).await;
         assert!(r.res.as_ref().unwrap().cancelled, "{}", h.id());
         assert_eq!(r.terminal(), 1, "{}: {:?}", h.id(), r.events);
         assert!(matches!(r.events.last(), Some(TurnEvent::Cancelled { .. })));
@@ -267,46 +322,16 @@ async fn cancel_emits_cancelled_exactly_once() {
 async fn cancel_kills_grandchild_claude() {
     let d = TempDir::new("gc-claude");
     let (h, _s) = claude(&format!("{}\nwait", spawn_grandchild(d.path())));
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let fut = h.run_stream(make_ctx(tx, cancel_rx));
-    tokio::pin!(fut);
-    let pid = read_pid(d.path());
-    tokio::pin!(pid);
-    let gc_pid = tokio::select! {
-        r = &mut fut => panic!("claude exited before writing pid: {r:?}"),
-        p = &mut pid => p,
-    };
-    assert!(alive(gc_pid));
-    let _ = cancel_tx.send(true);
-    let res = tokio::time::timeout(Duration::from_secs(30), fut)
-        .await
-        .expect("cancel hung");
-    assert!(res.unwrap().cancelled);
-    assert_dies(gc_pid).await;
+    let r = run_cancel_after_pid(&h, d.path()).await;
+    assert!(r.res.unwrap().cancelled);
 }
 
 #[tokio::test]
 async fn cancel_kills_grandchild_acp() {
     let d = TempDir::new("gc-acp");
     let (h, _s) = acp(&format!("{}\nwait", spawn_grandchild(d.path())));
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let fut = h.run_stream(make_ctx(tx, cancel_rx));
-    tokio::pin!(fut);
-    let pid = read_pid(d.path());
-    tokio::pin!(pid);
-    let gc_pid = tokio::select! {
-        r = &mut fut => panic!("acp exited before writing pid: {r:?}"),
-        p = &mut pid => p,
-    };
-    assert!(alive(gc_pid));
-    let _ = cancel_tx.send(true);
-    let res = tokio::time::timeout(Duration::from_secs(30), fut)
-        .await
-        .expect("cancel hung");
-    assert!(res.unwrap().cancelled);
-    assert_dies(gc_pid).await;
+    let r = run_cancel_after_pid(&h, d.path()).await;
+    assert!(r.res.unwrap().cancelled);
 }
 
 #[tokio::test]
@@ -316,20 +341,7 @@ async fn drop_kills_grandchild() {
     let d_ac = TempDir::new("gc-drop-acp");
     let (ac, _s2) = acp(&format!("{}\nwait", spawn_grandchild(d_ac.path())));
     for (h, d) in [(&cc as &dyn Harness, &d_cc), (&ac as &dyn Harness, &d_ac)] {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let (_ctx_tx, cancel) = watch::channel(false);
-        let gc_pid = {
-            let fut = h.run_stream(make_ctx(tx, cancel));
-            tokio::pin!(fut);
-            let pid = read_pid(d.path());
-            tokio::pin!(pid);
-            tokio::select! {
-                r = &mut fut => panic!("{} exited before writing pid: {r:?}", h.id()),
-                p = &mut pid => p,
-            }
-            // `fut` is dropped here while child + grandchild are running.
-        };
-        assert_dies(gc_pid).await;
+        run_drop_after_pid(h, d.path()).await;
     }
 }
 

@@ -52,10 +52,13 @@ fn kill_pgid(pgid: u32) {
     if pgid <= 1 {
         return;
     }
+    let Ok(pid) = libc::pid_t::try_from(pgid) else {
+        return;
+    };
     // SAFETY: killpg has no memory-safety preconditions; a stale/invalid
     // group yields ESRCH which we ignore.
     unsafe {
-        libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+        libc::killpg(pid, libc::SIGKILL);
     }
 }
 
