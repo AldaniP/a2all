@@ -77,12 +77,15 @@ RUST_TARGET=x86_64-apple-darwin ./scripts/build_macos.sh
 | `APP_VERSION` | Latest git tag (sans `v`) or `1.0.0` | `CFBundleShortVersionString` & `A2ALL_APP_VERSION` |
 | `BUILD_NUMBER` | `1` | `CFBundleVersion` |
 | `UPDATE_REPO` | `AldaniP/a2all` | Embedded `A2ALLUpdateRepo` queried by the auto-updater |
+| `FIGMA_ICON_ICNS` | Unset | Optional prebuilt `.icns` input; takes precedence over `FIGMA_ICON_PNG` |
+| `FIGMA_ICON_PNG` | Unset for local builds; set by GitHub workflows | PNG source used to generate the macOS iconset; GitHub builds use the Figma export |
 | `REQUIRE_NOTARIZATION` | `0` | Set to `1` to fail the build if signing or notarization credentials are absent |
 
 ### Assets & Entitlements
 
-- `macos/icon.svg` holds the canonical vector app icon.
-- `scripts/generate_macos_icon.py` is a zero-dependency Python 3 generator that produces all 10 `a2all.iconset` RGBA PNGs and the `660x400` `dmg-background.png` used by `iconutil` and Finder layout staging.
+- `assets/a2all-app-icon-figma.png` is the 4× PNG exported from Figma frame `6:199`. GitHub release and DMG smoke builds use this source directly and generate the macOS iconset/ICNS during each build. Keep the PNG committed so these builds use the checked-in Figma artwork.
+- `macos/icon.svg` is a vector logo source; the build does not convert it into the app icon.
+- `scripts/generate_macos_icon.py` is a zero-dependency Python 3 generator that produces the `660x400` `dmg-background.png` used by Finder layout staging and a fallback iconset for local builds without an explicit Figma icon.
 - `macos/entitlements.plist` defines hardened-runtime entitlements (`allow-jit`, `allow-unsigned-executable-memory`, `disable-library-validation`, `network.client`, `network.server`, `files.user-selected.read-write`).
 
 ## Triggering a GitHub Release

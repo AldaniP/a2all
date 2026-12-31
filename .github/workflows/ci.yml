@@ -47,6 +47,7 @@ jobs:
           RUST_TARGET: universal2-apple-darwin
           DMG_ARCH: universal
           MACOSX_DEPLOYMENT_TARGET: "13.0"
+          FIGMA_ICON_PNG: ${{ github.workspace }}/assets/a2all-app-icon-figma.png
           BUILD_NUMBER: ${{ github.run_number }}
           UPDATE_REPO: ${{ github.repository }}
         run: ./scripts/build_macos.sh

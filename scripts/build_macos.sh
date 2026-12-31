@@ -81,6 +81,15 @@ xml_escape() {
   printf '%s' "$s"
 }
 
+if [[ -n "${FIGMA_ICON_ICNS:-}" && ! -s "$FIGMA_ICON_ICNS" ]]; then
+  echo "error: FIGMA_ICON_ICNS is missing or empty: $FIGMA_ICON_ICNS" >&2
+  exit 1
+fi
+if [[ -n "${FIGMA_ICON_PNG:-}" && ! -s "$FIGMA_ICON_PNG" ]]; then
+  echo "error: FIGMA_ICON_PNG is missing or empty: $FIGMA_ICON_PNG" >&2
+  exit 1
+fi
+
 echo "==> Building a2all ${APP_VERSION} (build ${BUILD_NUMBER}) for ${RUST_TARGET} [arch=${DMG_ARCH}]"
 rm -rf "$BUILD_DIR" "$DIST_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$ASSETS_DIR" "$DIST_DIR"
@@ -130,7 +139,27 @@ chmod +x "$APP_DIR/Contents/MacOS/a2all"
 # 3. Generate app iconset (.icns) and DMG installer background
 echo "==> Generating macOS iconset and DMG background assets"
 python3 "$ROOT_DIR/scripts/generate_macos_icon.py" --out "$ASSETS_DIR"
-iconutil -c icns "$ASSETS_DIR/a2all.iconset" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+if [[ -n "${FIGMA_ICON_ICNS:-}" ]]; then
+  echo "==> Using Figma app icon ICNS: $FIGMA_ICON_ICNS"
+  cp "$FIGMA_ICON_ICNS" "$APP_DIR/Contents/Resources/AppIcon.icns"
+elif [[ -n "${FIGMA_ICON_PNG:-}" ]]; then
+  echo "==> Generating iconset from Figma export: $FIGMA_ICON_PNG"
+  rm -rf "$ASSETS_DIR/a2all.iconset"
+  mkdir -p "$ASSETS_DIR/a2all.iconset"
+  sips -z 16 16 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_16x16.png" >/dev/null
+  sips -z 32 32 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_16x16@2x.png" >/dev/null
+  sips -z 32 32 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_32x32.png" >/dev/null
+  sips -z 64 64 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_32x32@2x.png" >/dev/null
+  sips -z 128 128 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_128x128.png" >/dev/null
+  sips -z 256 256 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_128x128@2x.png" >/dev/null
+  sips -z 256 256 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_256x256.png" >/dev/null
+  sips -z 512 512 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_256x256@2x.png" >/dev/null
+  sips -z 512 512 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_512x512.png" >/dev/null
+  sips -z 1024 1024 "$FIGMA_ICON_PNG" --out "$ASSETS_DIR/a2all.iconset/icon_512x512@2x.png" >/dev/null
+  iconutil -c icns "$ASSETS_DIR/a2all.iconset" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+else
+  iconutil -c icns "$ASSETS_DIR/a2all.iconset" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 
 # 4. Write Info.plist
 SAFE_VERSION="$(xml_escape "$APP_VERSION")"

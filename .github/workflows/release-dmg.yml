@@ -101,6 +101,7 @@ jobs:
           BUILD_NUMBER: ${{ github.run_number }}
           UPDATE_REPO: ${{ github.repository }}
           MACOSX_DEPLOYMENT_TARGET: "13.0"
+          FIGMA_ICON_PNG: ${{ github.workspace }}/assets/a2all-app-icon-figma.png
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
