@@ -68,6 +68,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
+    let token_set = std::env::var("A2ALL_GUI_TOKEN")
+        .map(|t| !t.trim().is_empty())
+        .unwrap_or(false);
+    if !addr.ip().is_loopback() && !token_set {
+        eprintln!(
+            "error: refusing to bind {addr}: non-loopback address requires A2ALL_GUI_TOKEN to be set"
+        );
+        std::process::exit(2);
+    }
+
     let mut state = AppState::new(PathBuf::from(&rpc));
     if let Some(ws) = workspace {
         state = state.with_workspace_root(ws);

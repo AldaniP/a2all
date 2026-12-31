@@ -203,10 +203,26 @@ impl Harness for ClaudeCodeDriver {
         let mut result_text: Option<String> = None;
         let mut last_usage: Option<TokenUsage> = None;
 
+        let deadline = turn_timeout().map(|d| tokio::time::Instant::now() + d);
+
         loop {
             line.clear();
             let read_res = tokio::select! {
                 biased;
+                _ = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    stderr_task.abort();
+                    return Err(Error::Harness(format!(
+                        "{} turn timed out (A2ALL_TURN_TIMEOUT_SECS)",
+                        self.config.binary
+                    )));
+                }
                 _ = wait_cancelled(&mut ctx.cancel) => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
@@ -726,9 +742,28 @@ pub fn parse_stream_json(raw: &str) -> Result<Message> {
     })
 }
 
+/// Wall-clock limit for one streamed turn. `A2ALL_TURN_TIMEOUT_SECS` overrides
+/// the 30 minute default; `0` disables the limit.
+fn turn_timeout() -> Option<std::time::Duration> {
+    let secs = std::env::var("A2ALL_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(1800);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_timeout_defaults_and_disable() {
+        std::env::remove_var("A2ALL_TURN_TIMEOUT_SECS");
+        assert_eq!(turn_timeout(), Some(std::time::Duration::from_secs(1800)));
+        std::env::set_var("A2ALL_TURN_TIMEOUT_SECS", "0");
+        assert_eq!(turn_timeout(), None);
+        std::env::remove_var("A2ALL_TURN_TIMEOUT_SECS");
+    }
 
     #[test]
     fn parse_prefers_result_event() {

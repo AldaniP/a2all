@@ -61,4 +61,4 @@ All error responses return JSON `{ "error": "...", "code"?: <rpc_code> }`.
 - Keep `a2all-gui` dependency-lean (`a2all-core`, `a2all-rpc`, `axum`, `futures-util`, `reqwest`, `serde`, `serde_json`, `tokio`).
 
 ## Integration
-Run `a2all-engine --serve --db <path>` and `a2all-gui --rpc <socket> --workspace <dir>`. Set `A2ALL_GUI_TOKEN` to gate `/api/*` with bearer auth (`Authorization: Bearer <token>`), `A2ALL_APP_VERSION` to report the macOS bundle version, and `A2ALL_UPDATE_REPO` to override the GitHub release repository.
+Run `a2all-engine --serve --db <path>` and `a2all-gui --rpc <socket> --workspace <dir>`. Binding a non-loopback `--addr` is refused unless `A2ALL_GUI_TOKEN` is set. Set `A2ALL_GUI_TOKEN` to gate `/api/*` with bearer auth (`Authorization: Bearer <token>`), `A2ALL_APP_VERSION` to report the macOS bundle version, and `A2ALL_UPDATE_REPO` to override the GitHub release repository.
