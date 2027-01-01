@@ -632,6 +632,7 @@ impl Default for AcpConfig {
 pub struct AcpDriver {
     id: String,
     config: AcpConfig,
+    sandbox: Option<crate::sandbox::SandboxConfig>,
 }
 
 impl AcpDriver {
@@ -639,7 +640,18 @@ impl AcpDriver {
         Self {
             id: id.into(),
             config,
+            sandbox: None,
         }
+    }
+
+    /// Explicitly configure sandboxing (overrides `A2ALL_SANDBOX`).
+    pub fn with_sandbox(mut self, sandbox: crate::sandbox::SandboxConfig) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    pub fn sandbox(&self) -> Option<&crate::sandbox::SandboxConfig> {
+        self.sandbox.as_ref()
     }
 
     pub fn config(&self) -> &AcpConfig {
@@ -679,6 +691,10 @@ impl Harness for AcpDriver {
                 name: "steer".into(),
                 supported: false,
             },
+            HarnessCapability {
+                name: "sandbox".into(),
+                supported: crate::sandbox::sandbox_effective(self.sandbox.as_ref()),
+            },
         ])
     }
 
@@ -696,6 +712,13 @@ impl Harness for AcpDriver {
         cmd.stderr(std::process::Stdio::null());
         cmd.kill_on_drop(true);
         crate::proc::configure_group(&mut cmd);
+        crate::sandbox::apply_sandbox(
+            &mut cmd,
+            self.sandbox.as_ref(),
+            self.config.cwd.as_deref(),
+            &self.config.command,
+            &self.config.env,
+        );
 
         let mut child = cmd
             .spawn()
@@ -743,6 +766,13 @@ impl Harness for AcpDriver {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         crate::proc::configure_group(&mut cmd);
+        crate::sandbox::apply_sandbox(
+            &mut cmd,
+            self.sandbox.as_ref(),
+            self.config.cwd.as_deref(),
+            &self.config.command,
+            &self.config.env,
+        );
 
         let mut child = cmd
             .spawn()

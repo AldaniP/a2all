@@ -50,6 +50,7 @@ impl Default for ClaudeCodeConfig {
 pub struct ClaudeCodeDriver {
     id: String,
     config: ClaudeCodeConfig,
+    sandbox: Option<crate::sandbox::SandboxConfig>,
 }
 
 impl ClaudeCodeDriver {
@@ -57,7 +58,18 @@ impl ClaudeCodeDriver {
         Self {
             id: id.into(),
             config,
+            sandbox: None,
         }
+    }
+
+    /// Explicitly configure sandboxing (overrides `A2ALL_SANDBOX`).
+    pub fn with_sandbox(mut self, sandbox: crate::sandbox::SandboxConfig) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    pub fn sandbox(&self) -> Option<&crate::sandbox::SandboxConfig> {
+        self.sandbox.as_ref()
     }
 
     pub fn config(&self) -> &ClaudeCodeConfig {
@@ -137,6 +149,10 @@ impl Harness for ClaudeCodeDriver {
                 name: "steer".into(),
                 supported: false,
             },
+            HarnessCapability {
+                name: "sandbox".into(),
+                supported: crate::sandbox::sandbox_effective(self.sandbox.as_ref()),
+            },
         ])
     }
 
@@ -152,6 +168,13 @@ impl Harness for ClaudeCodeDriver {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         crate::proc::configure_group(&mut cmd);
+        crate::sandbox::apply_sandbox(
+            &mut cmd,
+            self.sandbox.as_ref(),
+            self.config.cwd.as_deref(),
+            &self.config.binary,
+            &[],
+        );
         let child = cmd
             .spawn()
             .map_err(|e| Error::Harness(format!("spawn {}: {e}", self.config.binary)))?;
@@ -188,6 +211,13 @@ impl Harness for ClaudeCodeDriver {
         if let Some(cwd) = &self.config.cwd {
             cmd.current_dir(cwd);
         }
+        crate::sandbox::apply_sandbox(
+            &mut cmd,
+            self.sandbox.as_ref(),
+            self.config.cwd.as_deref(),
+            &self.config.binary,
+            &[],
+        );
 
         let mut child = cmd
             .spawn()
