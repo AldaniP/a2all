@@ -130,7 +130,7 @@ pub fn evaluate_tool_call(
     name: &str,
     input: &Value,
 ) -> (String, AuditRecord) {
-    let safe_name = redact_secrets(name);
+    let safe_name = crate::redact_for_log(&redact_secrets(name));
     let action = action_from_tool_call(name, input)
         .unwrap_or_else(|| Action::new(ActionKind::RunCommand, format!("tool:{safe_name}")));
     let mut rec = policy.evaluate_audited(&action);

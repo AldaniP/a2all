@@ -941,10 +941,30 @@ impl DocStore {
         .map_err(db_err)
     }
 
+    /// List approval entries (`approval_id IS NOT NULL`, newest first).
+    pub fn list_approvals(
+        &self,
+        session_id: Option<i64>,
+        pending_only: bool,
+        limit: usize,
+    ) -> Result<Vec<PolicyAuditEntry>> {
+        self.list_policy_audit_inner(session_id, true, pending_only, limit)
+    }
+
     /// List policy audit entries (newest first), optionally filtered by `session_id` and pending status.
     pub fn list_policy_audit(
         &self,
         session_id: Option<i64>,
+        pending_only: bool,
+        limit: usize,
+    ) -> Result<Vec<PolicyAuditEntry>> {
+        self.list_policy_audit_inner(session_id, false, pending_only, limit)
+    }
+
+    fn list_policy_audit_inner(
+        &self,
+        session_id: Option<i64>,
+        approvals_only: bool,
         pending_only: bool,
         limit: usize,
     ) -> Result<Vec<PolicyAuditEntry>> {
@@ -954,6 +974,9 @@ impl DocStore {
         if let Some(sid) = session_id {
             conditions.push("session_id = ?");
             bind_values.push(SqlValue::Integer(sid));
+        }
+        if approvals_only {
+            conditions.push("approval_id IS NOT NULL");
         }
         if pending_only {
             conditions.push("approval_status = 'pending'");
@@ -1915,8 +1938,27 @@ mod tests {
         let cancelled = store.cancel_pending_approvals_for_turn("turn-2").unwrap();
         assert_eq!(cancelled, 1);
         assert!(store.list_policy_audit(Some(sid), true, 10).unwrap().is_empty());
+        store
+            .append_policy_audit(&NewPolicyAuditEntry {
+                approval_id: None,
+                session_id: Some(sid),
+                turn_id: Some("turn-3"),
+                harness_id: Some("mock"),
+                tool_name: Some("read_file"),
+                action_kind: "read_file",
+                target: "README.md",
+                decision: "allow",
+                reason: None,
+                rule_id: Some("default:allow-workspace-read"),
+                policy_mode: "audit_only",
+                approval_status: None,
+                timestamp_ms: 1236,
+            })
+            .expect("insert allow");
+        let approvals_all = store.list_approvals(Some(sid), false, 10).unwrap();
+        assert_eq!(approvals_all.len(), 2);
         let all = store.list_policy_audit(Some(sid), false, 10).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].approval_status.as_deref(), Some("cancelled"));
+        assert_eq!(all.len(), 3);
+        assert_eq!(approvals_all[0].approval_status.as_deref(), Some("cancelled"));
     }
 }

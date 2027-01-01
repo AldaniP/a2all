@@ -583,20 +583,22 @@ impl Engine {
         allow: bool,
     ) -> std::result::Result<Value, RpcError> {
         let status = if allow { "approved" } else { "denied" };
-        let pending = { self.pending_approvals.write().await.remove(approval_id) };
+        // Commit DB resolution before removing/consuming the live sender so a
+        // transient DB error never drops the channel and cancels a paused turn.
         let updated = self
             .store
             .resolve_policy_approval(approval_id, status)
             .map_err(|e| internal_error(e.to_string()))?;
-        let active = pending.is_some();
-        if let Some(entry) = pending {
-            let _ = entry.sender.send(allow);
-        }
         let Some(record) = updated else {
             return Err(invalid_params(format!(
                 "approval not found or already resolved: {approval_id}"
             )));
         };
+        let pending = { self.pending_approvals.write().await.remove(approval_id) };
+        let active = pending.is_some();
+        if let Some(entry) = pending {
+            let _ = entry.sender.send(allow);
+        }
         tracing::info!(
             approval_id,
             allowed = allow,
@@ -718,13 +720,32 @@ impl Engine {
             }
             Decision::Ask(reason) => {
                 let seq = self.approval_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                let approval_id = format!("apr-{session_id}-{seq}");
-                let initial_status = if allow_pause && !*cancel_rx.borrow() {
-                    "pending"
+                let ts_ns = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let approval_id = format!("apr-{session_id}-{ts_ns}-{seq}");
+                let should_pause = allow_pause && !*cancel_rx.borrow();
+                let initial_status = if should_pause { "pending" } else { "cancelled" };
+
+                // Register the live oneshot sender BEFORE persisting the pending row
+                // or emitting `approval_required` so an immediate `approval.resolve`
+                // cannot race ahead of registration and leave the turn hanging.
+                let rx = if should_pause {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.pending_approvals.write().await.insert(
+                        approval_id.clone(),
+                        policy::PendingApproval {
+                            sender: tx,
+                            turn_id: turn_id.to_string(),
+                        },
+                    );
+                    Some(rx)
                 } else {
-                    "cancelled"
+                    None
                 };
-                let _ = self.store.append_policy_audit(&NewPolicyAuditEntry {
+
+                let db_res = self.store.append_policy_audit(&NewPolicyAuditEntry {
                     approval_id: Some(&approval_id),
                     session_id: Some(session_id),
                     turn_id: Some(turn_id),
@@ -739,6 +760,21 @@ impl Engine {
                     approval_status: Some(initial_status),
                     timestamp_ms: record.timestamp_ms,
                 });
+                if let Err(err) = db_res {
+                    tracing::error!(
+                        approval_id = %approval_id,
+                        error = %redact_for_log(&err.to_string()),
+                        "failed to persist pending approval; failing closed"
+                    );
+                    self.pending_approvals.write().await.remove(&approval_id);
+                    if guard_cancel_reason.is_none() && !*cancel_rx.borrow() {
+                        *guard_cancel_reason =
+                            Some(format!("failed to persist approval for {action_kind}"));
+                        let _ = cancel_tx.send(true);
+                    }
+                    return;
+                }
+
                 tracing::info!(
                     approval_id = %approval_id,
                     harness_id,
@@ -772,20 +808,9 @@ impl Engine {
                 )
                 .await;
 
-                if !allow_pause || *cancel_rx.borrow() {
+                let Some(rx) = rx else {
                     return;
-                }
-
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                {
-                    self.pending_approvals.write().await.insert(
-                        approval_id.clone(),
-                        policy::PendingApproval {
-                            sender: tx,
-                            turn_id: turn_id.to_string(),
-                        },
-                    );
-                }
+                };
                 let mut wait_cancel = cancel_rx.clone();
                 let outcome = tokio::select! {
                     biased;
@@ -1793,23 +1818,6 @@ impl Engine {
                                     &forward_saw_cancelled,
                                     &mut last_progress,
                                 ).await;
-                                self.evaluate_turn_tool_call(
-                                    active_policy.as_ref(),
-                                    policy_mode,
-                                    candidate_id,
-                                    session_id,
-                                    &forward_turn_id,
-                                    &ev,
-                                    true,
-                                    &forward_notify,
-                                    &ctx,
-                                    &forward_saw_completed,
-                                    &forward_saw_cancelled,
-                                    &mut last_progress,
-                                    &mut guard_cancel_reason,
-                                    &cancel_rx,
-                                    &cancel_tx,
-                                ).await;
                                 let guard_ev = check_turn_guards(
                                     &ev,
                                     &mut tool_calls_seen,
@@ -1819,6 +1827,7 @@ impl Engine {
                                     &cancel_rx,
                                     &cancel_tx,
                                 );
+                                let allow_pause = guard_ev.is_none();
                                 if let Some(notice) = guard_ev {
                                     self.handle_stream_event(
                                         &forward_notify,
@@ -1831,6 +1840,23 @@ impl Engine {
                                         &mut last_progress,
                                     ).await;
                                 }
+                                self.evaluate_turn_tool_call(
+                                    active_policy.as_ref(),
+                                    policy_mode,
+                                    candidate_id,
+                                    session_id,
+                                    &forward_turn_id,
+                                    &ev,
+                                    allow_pause,
+                                    &forward_notify,
+                                    &ctx,
+                                    &forward_saw_completed,
+                                    &forward_saw_cancelled,
+                                    &mut last_progress,
+                                    &mut guard_cancel_reason,
+                                    &cancel_rx,
+                                    &cancel_tx,
+                                ).await;
                             }
                         }
                         join_res = &mut run_task => {
@@ -3344,7 +3370,7 @@ impl ConcurrentService for RpcService {
                 let approvals = self
                     .engine
                     .store()
-                    .list_policy_audit(session_id, !include_resolved, limit)
+                    .list_approvals(session_id, !include_resolved, limit)
                     .map_err(|e| internal_error(e.to_string()))?;
                 Ok(json!({ "approvals": approvals }))
             }
@@ -5526,6 +5552,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let approval_id = approval_id.expect("pending approval visible via approval.list");
+        assert_eq!(
+            approval_id.split('-').count(),
+            4,
+            "approval_id should include session, timestamp, and seq: {approval_id}"
+        );
         let resolved = svc
             .on_request(
                 "approval.resolve",
@@ -5536,6 +5567,15 @@ mod tests {
             .unwrap();
         assert_eq!(resolved["status"], "approved");
         assert_eq!(resolved["active"], true);
+        // Double resolve must fail cleanly.
+        assert!(svc
+            .on_request(
+                "approval.resolve",
+                &json!({ "id": approval_id, "allow": false }),
+                StreamWriter::noop(),
+            )
+            .await
+            .is_err());
 
         let out = turn_task.await.unwrap().expect("approved turn completes");
         assert!(!out.cancelled);
@@ -5592,12 +5632,39 @@ mod tests {
             .unwrap();
         assert_eq!(harnesses[0]["policy_mode"], "enforce");
 
-        // Verify policy.audit returns both resolved entries
+        // Add a non-approval allow row and verify approval.list excludes it while policy.audit includes it.
+        svc.engine()
+            .store()
+            .append_policy_audit(&NewPolicyAuditEntry {
+                approval_id: None,
+                session_id: None,
+                turn_id: None,
+                harness_id: Some("cmdh"),
+                tool_name: Some("read_file"),
+                action_kind: "read_file",
+                target: "README.md",
+                decision: "allow",
+                reason: None,
+                rule_id: Some("default:allow-workspace-read"),
+                policy_mode: "enforce",
+                approval_status: None,
+                timestamp_ms: 1,
+            })
+            .unwrap();
+        let approvals_all = svc
+            .on_request(
+                "approval.list",
+                &json!({ "include_resolved": true }),
+                StreamWriter::noop(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approvals_all["approvals"].as_array().unwrap().len(), 2);
         let audit = svc
             .on_request("policy.audit", &json!({}), StreamWriter::noop())
             .await
             .unwrap();
-        assert_eq!(audit["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(audit["entries"].as_array().unwrap().len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -18,7 +18,7 @@ This crate provides JSON-RPC 2.0 communication over Unix domain sockets for loca
 ## Policy & Approval RPC Contract
 - `harness.list`: each entry now includes `policy_mode`: `"enforce"` when the driver declares capability `tool_interpose: true`, or `"audit_only"` otherwise. Drivers that run tools inside their own CLI (without `tool_interpose: true`) cannot block tool execution before the subprocess starts; for those drivers the engine honestly reports `"audit_only"`, still persists redacted audit rows, emits notices, pauses event forwarding on `Ask`, and signals turn cancellation on `Deny`/rejected approval.
 - `approval.list` — params: `{ session_id?: number, include_resolved?: boolean, limit?: number }` (defaults: `include_resolved: false`, `limit: 100`, clamped `1..=1000`).
-  - Returns: `{ "approvals": [PolicyAuditEntry, ...] }` (newest first).
+  - Returns: `{ "approvals": [PolicyAuditEntry, ...] }` (newest first; rows with `approval_id IS NOT NULL` only — use `policy.audit` for `allow`/`deny` rows).
   - `PolicyAuditEntry`: `{ id, approval_id?, session_id?, turn_id?, harness_id?, tool_name?, action_kind, target, decision ("allow"|"ask"|"deny"), reason?, rule_id?, policy_mode ("enforce"|"audit_only"), approval_status? ("pending"|"approved"|"denied"|"cancelled"), resolved_at?, timestamp_ms, created_at }` (`target`/`reason`/`tool_name` are secret-redacted).
 - `approval.resolve` — params: `{ id: string, allow: boolean }`.
   - Returns: `{ "id": string, "allowed": boolean, "status": "approved" | "denied", "active": boolean, "entry": PolicyAuditEntry }` (`active` is `true` if a live paused turn was resumed/cancelled, `false` if only a stale DB row was resolved). Returns `-32602` (`INVALID_PARAMS`) if missing or already resolved.
