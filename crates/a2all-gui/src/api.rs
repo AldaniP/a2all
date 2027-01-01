@@ -258,6 +258,24 @@ struct ExportQuery {
 }
 
 #[derive(Deserialize, Default)]
+struct ApprovalsQuery {
+    session_id: Option<i64>,
+    include_resolved: Option<bool>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ResolveApprovalRequest {
+    allow: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct PolicyAuditQuery {
+    session_id: Option<i64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
 struct ActivitiesQuery {
     session_id: Option<i64>,
     kind: Option<String>,
@@ -978,6 +996,63 @@ async fn activities_handler(
         params["limit"] = json!(limit);
     }
     match rpc_call(&state, "activity.list", Some(params)).await {
+        Ok(v) => (StatusCode::OK, JsonResp(v)),
+        Err(err) => err.into_http(),
+    }
+}
+
+async fn approvals_list_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ApprovalsQuery>,
+) -> (StatusCode, JsonResp<Value>) {
+    let mut params = json!({});
+    if let Some(session_id) = query.session_id {
+        params["session_id"] = json!(session_id);
+    }
+    if let Some(include_resolved) = query.include_resolved {
+        params["include_resolved"] = json!(include_resolved);
+    }
+    if let Some(limit) = query.limit {
+        params["limit"] = json!(limit);
+    }
+    match rpc_call(&state, "approval.list", Some(params)).await {
+        Ok(v) => (StatusCode::OK, JsonResp(v)),
+        Err(err) => err.into_http(),
+    }
+}
+
+async fn approval_resolve_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ResolveApprovalRequest>,
+) -> (StatusCode, JsonResp<Value>) {
+    if id.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "approval id is required");
+    }
+    match rpc_call(
+        &state,
+        "approval.resolve",
+        Some(json!({ "id": id, "allow": req.allow })),
+    )
+    .await
+    {
+        Ok(v) => (StatusCode::OK, JsonResp(v)),
+        Err(err) => err.into_http(),
+    }
+}
+
+async fn policy_audit_handler(
+    State(state): State<AppState>,
+    Query(query): Query<PolicyAuditQuery>,
+) -> (StatusCode, JsonResp<Value>) {
+    let mut params = json!({});
+    if let Some(session_id) = query.session_id {
+        params["session_id"] = json!(session_id);
+    }
+    if let Some(limit) = query.limit {
+        params["limit"] = json!(limit);
+    }
+    match rpc_call(&state, "policy.audit", Some(params)).await {
         Ok(v) => (StatusCode::OK, JsonResp(v)),
         Err(err) => err.into_http(),
     }
@@ -1801,6 +1876,12 @@ pub fn routes(state: AppState) -> Router<()> {
         .route("/api/run", post(run_handler))
         .route("/api/run/stream", post(run_stream_handler))
         .route("/api/activities", get(activities_handler))
+        .route("/api/approvals", get(approvals_list_handler))
+        .route(
+            "/api/approvals/{id}/resolve",
+            post(approval_resolve_handler),
+        )
+        .route("/api/policy/audit", get(policy_audit_handler))
         .route("/api/workspace/files", get(workspace_files_handler))
         .route("/api/attachments/read", post(read_attachment_handler))
         .route(
@@ -2005,6 +2086,64 @@ mod tests {
                         json!({ "session_id": 7, "harness_id": "mock", "turn_id": "t1", "message": { "role": "assistant", "content": "Hello world" }, "cancelled": false }),
                     )
                 }
+                "approval.list" => Ok(json!({
+                    "approvals": [{
+                        "id": 1,
+                        "approval_id": "apr-1",
+                        "session_id": params.get("session_id").and_then(Value::as_i64).unwrap_or(7),
+                        "turn_id": "t1",
+                        "harness_id": "mock",
+                        "tool_name": "write_file",
+                        "action_kind": "write_file",
+                        "target": "src/main.rs",
+                        "decision": "ask",
+                        "reason": "write outside auto-allow",
+                        "rule_id": "default-write",
+                        "policy_mode": "audit_only",
+                        "approval_status": "pending",
+                        "timestamp_ms": 1700000000000i64,
+                        "created_at": "2027-01-01T00:00:00Z"
+                    }]
+                })),
+                "approval.resolve" => {
+                    let id = params["id"].as_str().unwrap_or("");
+                    if id == "missing" || id == "already-resolved" {
+                        Err(invalid_params(format!("approval `{id}` is not pending")))
+                    } else {
+                        let allow = params["allow"].as_bool().unwrap_or(false);
+                        let status = if allow { "approved" } else { "denied" };
+                        Ok(json!({
+                            "id": id,
+                            "allowed": allow,
+                            "status": status,
+                            "active": true,
+                            "entry": {
+                                "id": 1,
+                                "approval_id": id,
+                                "action_kind": "write_file",
+                                "target": "src/main.rs",
+                                "decision": "ask",
+                                "policy_mode": "enforce",
+                                "approval_status": status
+                            }
+                        }))
+                    }
+                }
+                "policy.audit" => Ok(json!({
+                    "entries": [{
+                        "id": 2,
+                        "session_id": params.get("session_id").and_then(Value::as_i64).unwrap_or(7),
+                        "tool_name": "run_command",
+                        "action_kind": "run_command",
+                        "target": "echo [REDACTED]",
+                        "decision": "deny",
+                        "reason": "denied by rule",
+                        "rule_id": "deny-cmd",
+                        "policy_mode": "audit_only",
+                        "timestamp_ms": 1700000001000i64,
+                        "created_at": "2027-01-01T00:00:01Z"
+                    }]
+                })),
                 "provider.list" => Ok(json!({
                     "providers": [{ "id": "freellmapi", "has_api_key": true, "api_key": "raw-secret", "base_url": "http://127.0.0.1:31415/v1", "model": "gpt-4o" }],
                     "routing_policy": "default_provider",
@@ -2629,6 +2768,152 @@ mod tests {
                 html.contains(&format!(r#"aria-label="{nav}""#)),
                 "missing nav aria-label {nav}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn approvals_and_policy_audit_routes_forward_and_gate_auth() {
+        let _guard = ENV_LOCK.lock().await;
+        std::env::set_var("A2ALL_GUI_TOKEN", "top-secret");
+
+        let dir = temp_dir("approvals");
+        let sock = dir.join("engine.sock");
+        let (calls, rpc_task) = spawn_mock_rpc(&sock).await;
+        let state = AppState::new(sock).with_workspace_root(dir.clone());
+        let (base, server) = spawn_gui_server(state).await;
+        let client = reqwest::Client::new();
+
+        // All three routes stay strictly behind /api/* bearer auth.
+        for req in [
+            client.get(format!("{base}/api/approvals")),
+            client
+                .post(format!("{base}/api/approvals/apr-1/resolve"))
+                .json(&json!({ "allow": true })),
+            client.get(format!("{base}/api/policy/audit")),
+        ] {
+            let resp = req.send().await.expect("unauth request");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // GET /api/approvals forwards query parameters.
+        let listed = client
+            .get(format!(
+                "{base}/api/approvals?session_id=7&include_resolved=true&limit=25"
+            ))
+            .bearer_auth("top-secret")
+            .send()
+            .await
+            .expect("approvals list");
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_json: Value = listed.json().await.expect("json");
+        assert_eq!(listed_json["approvals"][0]["approval_id"], "apr-1");
+        assert_eq!(listed_json["approvals"][0]["policy_mode"], "audit_only");
+
+        // POST /api/approvals/{id}/resolve (allow & deny).
+        let approved = client
+            .post(format!("{base}/api/approvals/apr-1/resolve"))
+            .bearer_auth("top-secret")
+            .json(&json!({ "allow": true }))
+            .send()
+            .await
+            .expect("resolve allow");
+        assert_eq!(approved.status(), StatusCode::OK);
+        let approved_json: Value = approved.json().await.expect("json");
+        assert_eq!(approved_json["status"], "approved");
+        assert_eq!(approved_json["allowed"], true);
+        assert_eq!(approved_json["active"], true);
+
+        let denied = client
+            .post(format!("{base}/api/approvals/apr-2/resolve"))
+            .bearer_auth("top-secret")
+            .json(&json!({ "allow": false }))
+            .send()
+            .await
+            .expect("resolve deny");
+        assert_eq!(denied.status(), StatusCode::OK);
+        assert_eq!(
+            denied.json::<Value>().await.expect("json")["status"],
+            "denied"
+        );
+
+        // Missing/already-resolved maps -32602 -> HTTP 400 with structured error JSON.
+        let missing = client
+            .post(format!("{base}/api/approvals/already-resolved/resolve"))
+            .bearer_auth("top-secret")
+            .json(&json!({ "allow": true }))
+            .send()
+            .await
+            .expect("resolve already-resolved");
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        let missing_json: Value = missing.json().await.expect("json");
+        assert_eq!(missing_json["code"], INVALID_PARAMS);
+        assert!(missing_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not pending"));
+
+        // Blank path segment (whitespace-only) rejected before RPC.
+        let blank = client
+            .post(format!("{base}/api/approvals/%20%20/resolve"))
+            .bearer_auth("top-secret")
+            .json(&json!({ "allow": true }))
+            .send()
+            .await
+            .expect("resolve blank");
+        assert_eq!(blank.status(), StatusCode::BAD_REQUEST);
+
+        // GET /api/policy/audit forwards session_id and limit.
+        let audit = client
+            .get(format!("{base}/api/policy/audit?session_id=7&limit=50"))
+            .bearer_auth("top-secret")
+            .send()
+            .await
+            .expect("policy audit");
+        assert_eq!(audit.status(), StatusCode::OK);
+        let audit_json: Value = audit.json().await.expect("json");
+        assert_eq!(audit_json["entries"][0]["decision"], "deny");
+        assert_eq!(audit_json["entries"][0]["policy_mode"], "audit_only");
+
+        let recorded = calls.lock().await;
+        assert!(recorded.iter().any(|(m, p)| {
+            m == "approval.list"
+                && p["session_id"] == 7
+                && p["include_resolved"] == true
+                && p["limit"] == 25
+        }));
+        assert!(recorded
+            .iter()
+            .any(|(m, p)| { m == "approval.resolve" && p["id"] == "apr-1" && p["allow"] == true }));
+        assert!(recorded
+            .iter()
+            .any(|(m, p)| { m == "policy.audit" && p["session_id"] == 7 && p["limit"] == 50 }));
+        drop(recorded);
+
+        std::env::remove_var("A2ALL_GUI_TOKEN");
+        server.abort();
+        rpc_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_html_handles_approvals_and_policy_audit() {
+        let html = include_str!("../dist/index.html");
+        for needle in [
+            r#"id="viewApprovals""#,
+            "Tinjau persetujuan",
+            "Tinjau permintaan izin tulis",
+            "approval_required",
+            "approval_resolved",
+            "policy_denied",
+            "audit saja",
+            "Tunda",
+            "Izinkan",
+            "/approvals",
+            "/policy/audit",
+            "policy_mode",
+            r#"role="alert""#,
+        ] {
+            assert!(html.contains(needle), "dist/index.html missing {needle}");
         }
     }
 }

@@ -2058,11 +2058,67 @@
         color: var(--fg-muted);
       }
 
+      .approval-card:focus-visible {
+        outline: 2px solid var(--accent-text);
+        outline-offset: 2px;
+      }
+
+      .approval-card.denied {
+        border-color: var(--status-danger);
+      }
+
+      .approval-card.resolved {
+        border-color: var(--border-subtle);
+      }
+
+      .approval-badges {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .approval-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        font-size: 12px;
+        color: var(--fg-muted);
+      }
+
+      .approval-target {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 18px;
+        color: var(--fg-secondary);
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-4);
+        padding: 6px 8px;
+        overflow-wrap: anywhere;
+      }
+
       .approval-actions {
         display: flex;
         align-items: center;
         gap: var(--space-8);
         flex-wrap: wrap;
+      }
+
+      .approvals-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin-block-end: 16px;
+      }
+
+      .approvals-list {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
       }
 
       /* Inline Edit Box */
@@ -3491,6 +3547,11 @@
               <div id="sessionGroups"></div>
               <div class="other-projects">
                 <span class="group-label">PROYEK LAIN</span>
+                <button type="button" class="other-proj-btn" id="shortcutApprovalsBtn">
+                  <span aria-hidden="true">▣</span>
+                  <span>Tinjau persetujuan</span>
+                  <span class="other-proj-count" id="otherApprovalsCount">lihat</span>
+                </button>
                 <button type="button" class="other-proj-btn" id="shortcutAgentsBtn">
                   <span aria-hidden="true">▣</span>
                   <span>Semua harness</span>
@@ -4123,6 +4184,54 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
 
           <!-- Real Provider CRUD, Diagnostics & Updates -->
           <div id="settingsPageContent" style="display:flex;flex-direction:column;gap:12px;margin-block-start:28px"></div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 09 · TINJAU PERSETUJUAN ==================== -->
+      <section class="view" id="viewApprovals" aria-label="Tinjau persetujuan">
+        <div class="page-view scroll-pane">
+          <div class="page-head">
+            <div class="page-head-copy">
+              <span class="eyebrow-mono">09 / KEBIJAKAN</span>
+              <h1 class="heading-xl">Tinjau persetujuan</h1>
+              <p>Evaluasi permintaan izin alat, periksa mode kebijakan harness, dan tinjau log audit teredaksi.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="approvalsRefreshBtn">Muat ulang</button>
+          </div>
+
+          <div class="approvals-toolbar">
+            <div class="dispatch-tabs" role="tablist" aria-label="Filter persetujuan">
+              <button type="button" class="chip active" role="tab" aria-selected="true" data-approvals-tab="pending">Menunggu <span id="approvalsPendingBadge" class="mono" style="color:inherit">0</span></button>
+              <button type="button" class="chip" role="tab" aria-selected="false" data-approvals-tab="all">Semua</button>
+            </div>
+            <div class="approval-badges" id="approvalsPolicySummary"></div>
+          </div>
+
+          <div class="approvals-list" id="approvalsPendingList" aria-live="polite"></div>
+
+          <div class="card" style="margin-block-start:24px">
+            <div class="diff-head" style="margin-block-end:8px">
+              <h2 class="title-md">Log audit kebijakan</h2>
+              <span class="text-label text-muted">Target &amp; alasan telah diredaksi</span>
+            </div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Waktu</th>
+                    <th scope="col">Aksi / Alat</th>
+                    <th scope="col">Target</th>
+                    <th scope="col">Keputusan</th>
+                    <th scope="col">Mode</th>
+                    <th scope="col">Status</th>
+                  </tr>
+                </thead>
+                <tbody id="policyAuditTableBody">
+                  <tr><td colspan="6" class="text-muted">Memuat log audit…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </section>
     </main>
@@ -5728,6 +5837,13 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         activitySessionId: '',
         activitySearch: '',
         updateInfo: null,
+        pendingApprovals: [],
+        approvalsList: [],
+        approvalsAuditEntries: [],
+        approvalsIncludeResolved: false,
+        approvalStates: {},
+        seenApprovalIds: new Set(),
+        pendingApprovalFocusId: null,
         streaming: false,
         streamAbort: null,
         turnEvents: [],
@@ -5864,6 +5980,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
           canvas: 'Live Canvas',
           agents: 'Agent Hub',
           connections: 'Koneksi & Data',
+          approvals: 'Tinjau persetujuan',
         };
         if (state.view === 'workspace' && state.activeSessionObj?.title) {
           document.title = `${state.activeSessionObj.title} — a2all`;
@@ -5949,6 +6066,8 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         harnesses: 'agents',
         connections: 'connections',
         settings: 'connections',
+        approvals: 'approvals',
+        permissions: 'approvals',
       };
 
       const VIEW_ELEMENT_MAP = {
@@ -5957,6 +6076,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         canvas: 'viewCanvas',
         agents: 'viewAgents',
         connections: 'viewConnections',
+        approvals: 'viewApprovals',
       };
 
       function closeAllMenus() {
@@ -5999,6 +6119,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         if (target === 'dispatch') loadDispatchView();
         if (target === 'agents') loadAgentsView();
         if (target === 'connections') loadConnectionsView();
+        if (target === 'approvals') loadApprovals();
       }
 
       function switchInspectorTab(tab) {
@@ -6807,6 +6928,208 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         if (!state.activeSessionObj) updateHeaderButtons();
       }
 
+      function parseJsonDetail(detail) {
+        if (!detail) return null;
+        if (typeof detail === 'object') return detail;
+        if (typeof detail === 'string') {
+          try {
+            const parsed = JSON.parse(detail);
+            return parsed && typeof parsed === 'object' ? parsed : null;
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      }
+
+      function approvalTitleForAction(kind) {
+        const k = String(kind || '').toLowerCase();
+        if (k === 'write_file') return 'Tinjau permintaan izin tulis';
+        if (k === 'run_command') return 'Tinjau permintaan izin perintah';
+        if (k === 'network') return 'Tinjau permintaan izin jaringan';
+        if (k === 'read_file') return 'Tinjau permintaan izin baca';
+        return 'Tinjau permintaan izin alat';
+      }
+
+      function policyModeBadgeHtml(mode) {
+        if (mode === 'audit_only') {
+          return '<span class="chip chip-warn" title="CLI agen menjalankan alat secara internal; kebijakan hanya diaudit sebelum pembatalan">audit saja</span>';
+        }
+        if (mode === 'enforce') {
+          return '<span class="chip chip-success">enforce</span>';
+        }
+        return '';
+      }
+
+      function approvalStatusBadgeHtml(status) {
+        const st = String(status || 'pending').toLowerCase();
+        if (st === 'approved') return '<span class="chip chip-success">Diizinkan</span>';
+        if (st === 'denied') return '<span class="chip chip-danger">Ditunda</span>';
+        if (st === 'cancelled') return '<span class="chip">Dibatalkan</span>';
+        return '<span class="chip chip-warn">Menunggu</span>';
+      }
+
+      function renderApprovalCardHtml(entry, opts = {}) {
+        const id = entry.approval_id || entry.id || '';
+        const local = id && state.approvalStates[id] ? state.approvalStates[id] : null;
+        const status = local?.status || entry.approval_status || (opts.denied ? 'denied' : 'pending');
+        const busy = !!local?.busy;
+        const isPending = !opts.denied && status === 'pending' && !!id;
+        const mode = entry.policy_mode || local?.policy_mode || '';
+        const toolName = entry.tool_name || entry.action_kind || 'alat';
+        const actionKind = entry.action_kind || '';
+        const target = entry.target || '';
+        const reason = entry.reason || '';
+        const ruleId = entry.rule_id || '';
+        const harnessId = entry.harness_id || '';
+        const title = opts.denied ? 'Diblokir oleh kebijakan izin' : approvalTitleForAction(actionKind);
+        const cardCls = opts.denied ? 'approval-card denied' : (isPending ? 'approval-card' : 'approval-card resolved');
+        const roleAttr = (opts.denied || isPending) ? ' role="alert"' : '';
+        const tabAttr = id && isPending ? ' tabindex="-1"' : '';
+        const dataAttr = id ? ` data-approval-card="${esc(id)}"` : '';
+        const metaParts = [actionKind, toolName && toolName !== actionKind ? toolName : '', harnessId, ruleId ? `rule: ${ruleId}` : ''].filter(Boolean);
+        const targetLabel = target || '(tanpa target)';
+        const actionsHtml = isPending
+          ? `<div class="approval-actions">
+              <button type="button" class="btn btn-secondary" data-approval-resolve="${esc(id)}" data-approval-allow="false" aria-label="Tunda ${esc(toolName)}"${busy ? ' disabled aria-busy="true"' : ''}>Tunda</button>
+              <button type="button" class="btn btn-primary" data-approval-resolve="${esc(id)}" data-approval-allow="true" aria-label="Izinkan ${esc(toolName)}"${busy ? ' disabled aria-busy="true"' : ''}>Izinkan</button>
+            </div>`
+          : '';
+        const auditNote = mode === 'audit_only'
+          ? '<span class="field-hint">Mode audit saja: alat dijalankan di dalam CLI agen tanpa pemblokiran pra-eksekusi.</span>'
+          : '';
+
+        return `<div class="${cardCls}"${roleAttr}${tabAttr}${dataAttr}>
+          <div class="approval-head">
+            <strong class="title-md">${esc(title)}</strong>
+            <div class="approval-badges">
+              ${policyModeBadgeHtml(mode)}
+              ${opts.denied ? '<span class="chip chip-danger">Ditolak</span>' : approvalStatusBadgeHtml(status)}
+            </div>
+          </div>
+          ${metaParts.length ? `<div class="approval-meta mono">${metaParts.map((m) => `<span>${esc(m)}</span>`).join('<span aria-hidden="true">·</span>')}</div>` : ''}
+          <div class="approval-target">${esc(targetLabel)}</div>
+          ${reason ? `<p class="approval-impact">${esc(reason)}</p>` : ''}
+          ${auditNote}
+          ${actionsHtml}
+        </div>`;
+      }
+
+      function updateApprovalBadges() {
+        const count = state.pendingApprovals.length;
+        const badge = el('approvalsPendingBadge');
+        if (badge) badge.textContent = String(count);
+        const side = el('otherApprovalsCount');
+        if (side) side.textContent = count > 0 ? `${count} menunggu` : 'lihat';
+        const perm = el('permissionChip');
+        if (perm) {
+          perm.textContent = count > 0 ? `Persetujuan · ${count}` : 'Supervised';
+          perm.setAttribute('aria-label', count > 0 ? `Tinjau ${count} permintaan persetujuan` : 'Buka tinjau persetujuan');
+        }
+        const sum = el('approvalsPolicySummary');
+        if (sum) {
+          const active = getHarnessObj(state.activeHarness) || state.harnesses[0];
+          const modes = new Set(state.harnesses.map((h) => h.policy_mode).filter(Boolean));
+          if (active?.policy_mode) {
+            sum.innerHTML = `<span class="text-label text-muted">Harness aktif:</span>${policyModeBadgeHtml(active.policy_mode)}`;
+          } else if (modes.has('audit_only')) {
+            sum.innerHTML = `<span class="text-label text-muted">Kebijakan:</span>${policyModeBadgeHtml('audit_only')}`;
+          } else if (modes.has('enforce')) {
+            sum.innerHTML = `<span class="text-label text-muted">Kebijakan:</span>${policyModeBadgeHtml('enforce')}`;
+          } else {
+            sum.innerHTML = '';
+          }
+        }
+      }
+
+      function renderApprovalsView() {
+        const listEl = el('approvalsPendingList');
+        if (listEl) {
+          const items = state.approvalsIncludeResolved ? state.approvalsList : state.pendingApprovals;
+          if (!items.length) {
+            listEl.innerHTML = `<div class="card"><p class="text-muted">${state.approvalsIncludeResolved ? 'Belum ada riwayat persetujuan.' : 'Tidak ada permintaan persetujuan yang menunggu.'}</p></div>`;
+          } else {
+            listEl.innerHTML = items.map((entry) => renderApprovalCardHtml(entry, { denied: entry.decision === 'deny' })).join('');
+          }
+        }
+        const tbody = el('policyAuditTableBody');
+        if (tbody) {
+          if (!state.approvalsAuditEntries.length) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-muted">Belum ada catatan audit kebijakan.</td></tr>';
+          } else {
+            tbody.innerHTML = state.approvalsAuditEntries.map((row) => {
+              const dec = String(row.decision || '');
+              const decCls = dec === 'deny' ? 'chip-danger' : (dec === 'ask' ? 'chip-warn' : 'chip-success');
+              return `<tr>
+                <td class="mono">${esc(formatShortTime(row.created_at) || String(row.timestamp_ms || ''))}</td>
+                <td><span class="mono">${esc(row.action_kind || '')}</span>${row.tool_name ? `<div class="text-muted">${esc(row.tool_name)}</div>` : ''}</td>
+                <td class="mono" style="max-inline-size:320px;overflow-wrap:anywhere">${esc(row.target || '')}</td>
+                <td><span class="chip ${decCls}">${esc(dec)}</span></td>
+                <td>${policyModeBadgeHtml(row.policy_mode) || '<span class="text-muted">—</span>'}</td>
+                <td>${row.approval_status ? approvalStatusBadgeHtml(row.approval_status) : '<span class="text-muted">—</span>'}</td>
+              </tr>`;
+            }).join('');
+          }
+        }
+        updateApprovalBadges();
+      }
+
+      async function loadApprovals() {
+        try {
+          const pendingRes = await api('/approvals?include_resolved=false&limit=100');
+          state.pendingApprovals = Array.isArray(pendingRes?.approvals) ? pendingRes.approvals : [];
+          for (const a of state.pendingApprovals) {
+            const aid = a.approval_id || a.id;
+            if (aid && !state.approvalStates[aid]?.busy) {
+              state.approvalStates[aid] = { status: a.approval_status || 'pending', policy_mode: a.policy_mode };
+            }
+          }
+          if (state.view === 'approvals') {
+            const [listRes, auditRes] = await Promise.all([
+              state.approvalsIncludeResolved ? api('/approvals?include_resolved=true&limit=100') : Promise.resolve({ approvals: state.pendingApprovals }),
+              api('/policy/audit?limit=100'),
+            ]);
+            state.approvalsList = Array.isArray(listRes?.approvals) ? listRes.approvals : [];
+            state.approvalsAuditEntries = Array.isArray(auditRes?.entries) ? auditRes.entries : [];
+            renderApprovalsView();
+          } else {
+            updateApprovalBadges();
+          }
+        } catch (err) {
+          if (state.view === 'approvals') {
+            const listEl = el('approvalsPendingList');
+            if (listEl) listEl.innerHTML = `<div class="card" role="alert"><p style="color:var(--status-danger)">Gagal memuat persetujuan: ${esc(err.message)}</p></div>`;
+          }
+        }
+      }
+
+      async function resolveApproval(id, allow) {
+        if (!id) return;
+        const prev = state.approvalStates[id] || { status: 'pending' };
+        if (prev.busy) return;
+        state.approvalStates[id] = { ...prev, busy: true };
+        if (state.view === 'approvals') renderApprovalsView();
+        if (state.streaming) scheduleStreamPaint();
+        try {
+          const res = await api(`/approvals/${encodeURIComponent(id)}/resolve`, {
+            method: 'POST',
+            body: JSON.stringify({ allow: !!allow }),
+          });
+          const status = res?.status || (allow ? 'approved' : 'denied');
+          state.approvalStates[id] = { status, policy_mode: res?.entry?.policy_mode || prev.policy_mode, busy: false };
+          state.pendingApprovals = state.pendingApprovals.filter((a) => (a.approval_id || a.id) !== id);
+          toast(allow ? 'Permintaan izin diizinkan' : 'Permintaan izin ditunda');
+          await loadApprovals();
+          if (state.streaming) scheduleStreamPaint();
+          else renderMessages();
+        } catch (err) {
+          state.approvalStates[id] = { ...prev, busy: false };
+          toast('Gagal memproses persetujuan: ' + (err?.message || err));
+          if (state.view === 'approvals') renderApprovalsView();
+          if (state.streaming) scheduleStreamPaint();
+        }
+      }
+
       function renderTurnEventCard(ev) {
         const kind = ev.type || 'progress';
         if (kind === 'thinking') {
@@ -6819,6 +7142,36 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
           </details>`;
         }
         if (kind === 'progress') {
+          const payload = parseJsonDetail(ev.detail);
+          if (ev.stage === 'approval_required' && payload) {
+            return renderApprovalCardHtml({
+              approval_id: payload.id,
+              tool_name: payload.tool_name,
+              action_kind: payload.action_kind,
+              target: payload.target,
+              reason: payload.reason,
+              rule_id: payload.rule_id,
+              harness_id: payload.harness_id,
+              policy_mode: payload.policy_mode,
+              approval_status: 'pending',
+            });
+          }
+          if (ev.stage === 'approval_resolved' && payload) {
+            const st = payload.status || (payload.allowed ? 'approved' : 'denied');
+            return `<div class="approval-card resolved">
+              <div class="approval-head">
+                <strong class="title-md">Persetujuan diperbarui</strong>
+                <div class="approval-badges">
+                  ${policyModeBadgeHtml(payload.policy_mode)}
+                  ${approvalStatusBadgeHtml(st)}
+                </div>
+              </div>
+              <div class="approval-meta mono"><span>${esc(payload.id || '')}</span></div>
+            </div>`;
+          }
+          if (ev.stage === 'policy_denied' && payload) {
+            return renderApprovalCardHtml(payload, { denied: true });
+          }
           return `<details class="tool-trace-card">
             <summary>
               <div class="tool-trace-top"><span class="tool-trace-cmd">› ${esc(ev.stage || 'working')}${ev.detail ? ' — ' + esc(ev.detail) : ''}</span><span class="tool-trace-ms">aktif</span></div>
@@ -7069,6 +7422,12 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
             if (state.streamThinking) merged.push({ type: 'thinking', text: state.streamThinking });
             for (const e of state.turnEvents) merged.push(e);
             evBox.innerHTML = merged.map(renderTurnEventCard).join('');
+            if (state.pendingApprovalFocusId) {
+              const targetId = state.pendingApprovalFocusId;
+              state.pendingApprovalFocusId = null;
+              const node = [...evBox.querySelectorAll('[data-approval-card]')].find((n) => n.dataset.approvalCard === targetId);
+              node?.focus({ preventScroll: false });
+            }
           }
           renderRightPanelDiffAndTerminal();
           scrollChat(false);
@@ -7323,6 +7682,61 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
           return;
         }
         if (type === 'progress') {
+          const payload = parseJsonDetail(ev.detail);
+          if (ev.stage === 'approval_required' && payload) {
+            const aid = payload.id || '';
+            if (statusText) statusText.textContent = '· Menunggu persetujuan…';
+            if (aid) {
+              if (!state.approvalStates[aid]) state.approvalStates[aid] = { status: 'pending', policy_mode: payload.policy_mode };
+              if (!state.pendingApprovals.some((a) => (a.approval_id || a.id) === aid)) {
+                state.pendingApprovals.unshift({
+                  approval_id: aid,
+                  session_id: payload.session_id,
+                  turn_id: payload.turn_id,
+                  harness_id: payload.harness_id,
+                  tool_name: payload.tool_name,
+                  action_kind: payload.action_kind,
+                  target: payload.target,
+                  reason: payload.reason,
+                  rule_id: payload.rule_id,
+                  policy_mode: payload.policy_mode,
+                  approval_status: 'pending',
+                });
+              }
+              if (!state.seenApprovalIds.has(aid)) {
+                state.seenApprovalIds.add(aid);
+                state.pendingApprovalFocusId = aid;
+              }
+            }
+            updateApprovalBadges();
+            if (state.view === 'approvals') renderApprovalsView();
+            state.turnEvents.push(ev);
+            prependInspectorActivity({ kind: 'approval', title: approvalTitleForAction(payload.action_kind), detail: payload.target || payload.tool_name || '' });
+            scheduleStreamPaint();
+            return;
+          }
+          if (ev.stage === 'approval_resolved' && payload) {
+            const aid = payload.id || '';
+            const st = payload.status || (payload.allowed ? 'approved' : 'denied');
+            if (aid) {
+              state.approvalStates[aid] = { status: st, policy_mode: payload.policy_mode, busy: false };
+              state.pendingApprovals = state.pendingApprovals.filter((a) => (a.approval_id || a.id) !== aid);
+            }
+            if (statusText) statusText.textContent = `· Persetujuan: ${st}`;
+            updateApprovalBadges();
+            if (state.view === 'approvals') renderApprovalsView();
+            state.turnEvents.push(ev);
+            prependInspectorActivity({ kind: 'approval', title: `Persetujuan (${st})`, detail: aid });
+            scheduleStreamPaint();
+            return;
+          }
+          if (ev.stage === 'policy_denied' && payload) {
+            if (statusText) statusText.textContent = '· Diblokir oleh kebijakan izin';
+            state.turnEvents.push(ev);
+            prependInspectorActivity({ kind: 'policy_denied', title: 'Diblokir kebijakan', detail: payload.target || payload.reason || '' });
+            scheduleStreamPaint();
+            return;
+          }
           if (statusText) statusText.textContent = `· ${ev.detail || ev.stage || 'Bekerja…'}`;
           state.turnEvents.push(ev);
           prependInspectorActivity({ kind: 'progress', title: ev.stage || 'Progres', detail: ev.detail || '' });
@@ -7534,6 +7948,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         { id: 'view-canvas', title: 'Buka Live Canvas', sub: 'Pratinjau & anotasi elemen UI', shortcut: '⌘3', run: () => switchView('canvas') },
         { id: 'view-agents', title: 'Buka Agent Hub', sub: 'Harness, BYOA, ACP & kuota token', shortcut: '⌘4', run: () => switchView('agents') },
         { id: 'view-connections', title: 'Buka Koneksi & Data', sub: 'Provider, diagnostik & pembaruan', shortcut: '⌘5', run: () => switchView('connections') },
+        { id: 'view-approvals', title: 'Tinjau persetujuan', sub: 'Permintaan izin alat & log audit kebijakan', shortcut: '⌘6', run: () => switchView('approvals') },
         { id: 'rename', title: 'Ubah judul thread aktif', sub: 'Perbarui judul percakapan', shortcut: '', run: () => state.activeSessionObj && openRenameDialog(state.activeSessionObj) },
         { id: 'pin', title: 'Sematkan / lepas thread aktif', sub: 'Tampilkan di bagian atas sidebar', shortcut: '', run: () => state.activeSessionObj && handleThreadAction('pin', state.activeSessionObj) },
         { id: 'archive', title: 'Tandai selesai / aktifkan thread', sub: 'Pindahkan antar kolom status', shortcut: '', run: () => state.activeSessionObj && handleThreadAction('archive', state.activeSessionObj) },
@@ -7896,7 +8311,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
                 <span class="agent-badge neutral">${esc(agentCode(h.name || h.id))}</span>
                 <div>
                   <div class="title-md">${esc(h.name || h.id)}</div>
-                  <div class="mono text-muted">CLI · ${esc(h.id)}</div>
+                  <div class="mono text-muted">CLI · ${esc(h.id)} ${h.policy_mode ? policyModeBadgeHtml(h.policy_mode) : ''}</div>
                 </div>
               </div>
             </td>
@@ -7926,7 +8341,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         if (el('selectedAgentSub')) el('selectedAgentSub').textContent = h ? `Profil proyek · ${state.workspaceName} · ${h.id}` : 'Tambahkan harness atau provider';
         if (el('selectedAgentDesc')) el('selectedAgentDesc').textContent = h?.health?.detail || 'Tentukan izin baca, tulis, dan perintah atau uji koneksi harness.';
         if (el('selectedAgentCaps')) {
-          el('selectedAgentCaps').innerHTML = (h?.capabilities || []).map((c) => `<span class="chip ${c.supported ? 'chip-running' : ''}">${c.supported ? '✓' : '—'} ${esc(c.name)}</span>`).join('');
+          el('selectedAgentCaps').innerHTML = (h?.policy_mode ? policyModeBadgeHtml(h.policy_mode) : '') + (h?.capabilities || []).map((c) => `<span class="chip ${c.supported ? 'chip-running' : ''}">${c.supported ? '✓' : '—'} ${esc(c.name)}</span>`).join('');
         }
         const slots = el('credentialSlotsList');
         if (slots) {
@@ -8420,7 +8835,20 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
             loadSessions();
           });
         });
+        el('shortcutApprovalsBtn')?.addEventListener('click', () => switchView('approvals'));
         el('shortcutAgentsBtn')?.addEventListener('click', () => switchView('agents'));
+        el('approvalsRefreshBtn')?.addEventListener('click', () => loadApprovals());
+        document.querySelectorAll('[data-approvals-tab]').forEach((tab) => {
+          tab.addEventListener('click', () => {
+            state.approvalsIncludeResolved = tab.dataset.approvalsTab === 'all';
+            document.querySelectorAll('[data-approvals-tab]').forEach((t) => {
+              const on = t === tab;
+              t.classList.toggle('active', on);
+              t.setAttribute('aria-selected', on ? 'true' : 'false');
+            });
+            loadApprovals();
+          });
+        });
         el('shortcutTrashBtn')?.addEventListener('click', () => {
           state.filter = 'trash';
           el('trashFilterChip')?.classList.remove('hidden');
@@ -8434,7 +8862,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
 
         // Thread header actions
         el('activeAgentsChip')?.addEventListener('click', () => switchView('agents'));
-        el('permissionChip')?.addEventListener('click', () => switchInspectorTab('report'));
+        el('permissionChip')?.addEventListener('click', () => switchView('approvals'));
         el('threadActionsMenuBtn')?.addEventListener('click', (e) => { e.stopPropagation(); toggleMenu('threadActionsMenuBtn', 'threadActionsMenu'); });
         el('renameHeaderBtn')?.addEventListener('click', () => { closeAllMenus(); if (state.activeSessionObj) openRenameDialog(state.activeSessionObj); });
         el('pinHeaderBtn')?.addEventListener('click', () => { closeAllMenus(); if (state.activeSessionObj) handleThreadAction('pin', state.activeSessionObj); });
@@ -8799,6 +9227,12 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
             toast('Ditambahkan ke draf (tidak otomatis dikirim)');
             return;
           }
+          const approveBtn = e.target.closest('[data-approval-resolve]');
+          if (approveBtn) {
+            e.stopPropagation();
+            resolveApproval(approveBtn.dataset.approvalResolve, approveBtn.dataset.approvalAllow === 'true');
+            return;
+          }
           const dynNav = e.target.closest('[data-go-nav]');
           if (dynNav) { closeAllMenus(); switchView(dynNav.dataset.goNav); return; }
           const retryBtn = e.target.closest('[data-retry-last]');
@@ -8875,6 +9309,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
           else if (k === '3') { e.preventDefault(); switchView('canvas'); }
           else if (k === '4') { e.preventDefault(); switchView('agents'); }
           else if (k === '5') { e.preventDefault(); switchView('connections'); }
+          else if (k === '6') { e.preventDefault(); switchView('approvals'); }
           else if (e.shiftKey && k === 'e') {
             e.preventDefault();
             if (state.activeSession) exportSession(state.activeSession, 'markdown');
@@ -8892,9 +9327,13 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
       loadHarnesses();
       loadSessions();
       loadAllSessionsCache();
+      loadApprovals();
       setInterval(() => {
         if (!state.streaming && state.view === 'workspace') {
           loadSessions();
+        }
+        if (!state.streaming) {
+          loadApprovals();
         }
       }, 10000);
     })();
