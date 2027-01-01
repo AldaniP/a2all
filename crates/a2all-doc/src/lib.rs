@@ -111,6 +111,54 @@ pub struct DbStats {
     pub activities: usize,
 }
 
+/// A persisted permission-policy audit record (targets/reasons stored secret-redacted).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyAuditEntry {
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub action_kind: String,
+    pub target: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    pub policy_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    pub timestamp_ms: u64,
+    pub created_at: String,
+}
+
+/// Input parameters for inserting a [`PolicyAuditEntry`].
+#[derive(Debug, Clone)]
+pub struct NewPolicyAuditEntry<'a> {
+    pub approval_id: Option<&'a str>,
+    pub session_id: Option<i64>,
+    pub turn_id: Option<&'a str>,
+    pub harness_id: Option<&'a str>,
+    pub tool_name: Option<&'a str>,
+    pub action_kind: &'a str,
+    pub target: &'a str,
+    pub decision: &'a str,
+    pub reason: Option<&'a str>,
+    pub rule_id: Option<&'a str>,
+    pub policy_mode: &'a str,
+    pub approval_status: Option<&'a str>,
+    pub timestamp_ms: u64,
+}
+
 /// Rendered export artifact for a session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExportedSession {
@@ -200,8 +248,28 @@ impl DocStore {
                 error TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
              );
+             CREATE TABLE IF NOT EXISTS policy_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                approval_id TEXT,
+                session_id INTEGER,
+                turn_id TEXT,
+                harness_id TEXT,
+                tool_name TEXT,
+                action_kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                reason TEXT,
+                rule_id TEXT,
+                policy_mode TEXT NOT NULL DEFAULT 'audit_only',
+                approval_status TEXT,
+                resolved_at TEXT,
+                timestamp_ms INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );
              CREATE INDEX IF NOT EXISTS idx_activities_session_id ON activities(session_id);
-             CREATE INDEX IF NOT EXISTS idx_usage_logs_session_id ON usage_logs(session_id);",
+             CREATE INDEX IF NOT EXISTS idx_usage_logs_session_id ON usage_logs(session_id);
+             CREATE INDEX IF NOT EXISTS idx_policy_audit_session_id ON policy_audit(session_id);
+             CREATE INDEX IF NOT EXISTS idx_policy_audit_approval_id ON policy_audit(approval_id);",
         )?;
 
         let session_cols = table_columns(conn, "sessions")?;
@@ -793,6 +861,122 @@ impl DocStore {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
     }
 
+    /// Persist a secret-redacted permission policy audit record; returns its row id.
+    pub fn append_policy_audit(&self, entry: &NewPolicyAuditEntry<'_>) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO policy_audit (
+                approval_id, session_id, turn_id, harness_id, tool_name, action_kind,
+                target, decision, reason, rule_id, policy_mode, approval_status, timestamp_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                entry.approval_id,
+                entry.session_id,
+                entry.turn_id,
+                entry.harness_id,
+                entry.tool_name,
+                entry.action_kind,
+                entry.target,
+                entry.decision,
+                entry.reason,
+                entry.rule_id,
+                entry.policy_mode,
+                entry.approval_status,
+                i64::try_from(entry.timestamp_ms).unwrap_or(i64::MAX),
+            ],
+        )
+        .map_err(db_err)?;
+        let id = conn.last_insert_rowid();
+        tracing::debug!(
+            audit_id = id,
+            ?entry.session_id,
+            action_kind = entry.action_kind,
+            decision = entry.decision,
+            approval_status = ?entry.approval_status,
+            policy_mode = entry.policy_mode,
+            "policy audit recorded"
+        );
+        Ok(id)
+    }
+
+    /// Resolve a pending approval record by `approval_id`, returning the updated row if matched.
+    pub fn resolve_policy_approval(
+        &self,
+        approval_id: &str,
+        status: &str,
+    ) -> Result<Option<PolicyAuditEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE policy_audit
+                 SET approval_status = ?1, resolved_at = datetime('now')
+                 WHERE approval_id = ?2 AND approval_status = 'pending'",
+                params![status, approval_id],
+            )
+            .map_err(db_err)?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, approval_id, session_id, turn_id, harness_id, tool_name, action_kind,
+                    target, decision, reason, rule_id, policy_mode, approval_status,
+                    resolved_at, timestamp_ms, created_at
+             FROM policy_audit WHERE approval_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![approval_id],
+            row_to_policy_audit,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Mark any remaining pending approvals for `turn_id` as `cancelled`.
+    pub fn cancel_pending_approvals_for_turn(&self, turn_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE policy_audit
+             SET approval_status = 'cancelled', resolved_at = datetime('now')
+             WHERE turn_id = ?1 AND approval_status = 'pending'",
+            params![turn_id],
+        )
+        .map_err(db_err)
+    }
+
+    /// List policy audit entries (newest first), optionally filtered by `session_id` and pending status.
+    pub fn list_policy_audit(
+        &self,
+        session_id: Option<i64>,
+        pending_only: bool,
+        limit: usize,
+    ) -> Result<Vec<PolicyAuditEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut conditions = Vec::new();
+        let mut bind_values: Vec<SqlValue> = Vec::new();
+        if let Some(sid) = session_id {
+            conditions.push("session_id = ?");
+            bind_values.push(SqlValue::Integer(sid));
+        }
+        if pending_only {
+            conditions.push("approval_status = 'pending'");
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        bind_values.push(SqlValue::Integer(limit.min(i64::MAX as usize) as i64));
+        let sql = format!(
+            "SELECT id, approval_id, session_id, turn_id, harness_id, tool_name, action_kind,
+                    target, decision, reason, rule_id, policy_mode, approval_status,
+                    resolved_at, timestamp_ms, created_at
+             FROM policy_audit {where_clause} ORDER BY id DESC LIMIT ?"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_values), row_to_policy_audit)
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
     /// Record a usage log entry; returns its row id.
     #[allow(clippy::too_many_arguments)]
     pub fn record_usage(
@@ -1030,6 +1214,28 @@ fn parse_optional_json(col_idx: usize, raw: Option<String>) -> rusqlite::Result<
         }),
         None => Ok(None),
     }
+}
+
+fn row_to_policy_audit(row: &Row<'_>) -> rusqlite::Result<PolicyAuditEntry> {
+    let ts: i64 = row.get(14)?;
+    Ok(PolicyAuditEntry {
+        id: row.get(0)?,
+        approval_id: row.get(1)?,
+        session_id: row.get(2)?,
+        turn_id: row.get(3)?,
+        harness_id: row.get(4)?,
+        tool_name: row.get(5)?,
+        action_kind: row.get(6)?,
+        target: row.get(7)?,
+        decision: row.get(8)?,
+        reason: row.get(9)?,
+        rule_id: row.get(10)?,
+        policy_mode: row.get(11)?,
+        approval_status: row.get(12)?,
+        resolved_at: row.get(13)?,
+        timestamp_ms: ts.max(0) as u64,
+        created_at: row.get(15)?,
+    })
 }
 
 fn row_to_stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
@@ -1652,5 +1858,65 @@ mod tests {
                 activities: 2,
             }
         );
+    }
+
+    #[test]
+    fn policy_audit_append_list_resolve_and_cancel() {
+        let store = DocStore::in_memory().expect("open");
+        let sid = store.create_session("audit", "mock").expect("session");
+        store
+            .append_policy_audit(&NewPolicyAuditEntry {
+                approval_id: Some("apr-1"),
+                session_id: Some(sid),
+                turn_id: Some("turn-1"),
+                harness_id: Some("mock"),
+                tool_name: Some("bash"),
+                action_kind: "run_command",
+                target: "echo [REDACTED]",
+                decision: "ask",
+                reason: Some("needs approval"),
+                rule_id: Some("builtin:default"),
+                policy_mode: "audit_only",
+                approval_status: Some("pending"),
+                timestamp_ms: 1234,
+            })
+            .expect("insert 1");
+        store
+            .append_policy_audit(&NewPolicyAuditEntry {
+                approval_id: Some("apr-2"),
+                session_id: Some(sid),
+                turn_id: Some("turn-2"),
+                harness_id: Some("mock"),
+                tool_name: Some("write_file"),
+                action_kind: "write_file",
+                target: "a.rs",
+                decision: "ask",
+                reason: Some("needs approval"),
+                rule_id: Some("builtin:default"),
+                policy_mode: "audit_only",
+                approval_status: Some("pending"),
+                timestamp_ms: 1235,
+            })
+            .expect("insert 2");
+
+        let pending = store.list_policy_audit(Some(sid), true, 10).unwrap();
+        assert_eq!(pending.len(), 2);
+        let resolved = store
+            .resolve_policy_approval("apr-1", "approved")
+            .unwrap()
+            .expect("resolved");
+        assert_eq!(resolved.approval_status.as_deref(), Some("approved"));
+        assert!(resolved.resolved_at.is_some());
+        assert!(store
+            .resolve_policy_approval("apr-1", "denied")
+            .unwrap()
+            .is_none());
+
+        let cancelled = store.cancel_pending_approvals_for_turn("turn-2").unwrap();
+        assert_eq!(cancelled, 1);
+        assert!(store.list_policy_audit(Some(sid), true, 10).unwrap().is_empty());
+        let all = store.list_policy_audit(Some(sid), false, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].approval_status.as_deref(), Some("cancelled"));
     }
 }
