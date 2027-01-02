@@ -463,6 +463,7 @@
         color: var(--status-danger);
       }
 
+      .mobile-header-actions,
       .mobile-conn-badge,
       .mobile-menu-btn,
       .mobile-bottom-nav,
@@ -3191,6 +3192,21 @@
       @media (max-width: 1024px) {
         .agents-body {
           flex-direction: column;
+          align-items: stretch;
+        }
+        .agents-main {
+          inline-size: 100%;
+          max-inline-size: 100%;
+          min-inline-size: 0;
+        }
+        .agents-main > * {
+          min-inline-size: 0;
+          max-inline-size: 100%;
+        }
+        .agents-table-wrap,
+        .data-table-wrap {
+          max-inline-size: 100%;
+          overflow-x: auto;
         }
         .agents-rail {
           inline-size: 100%;
@@ -3202,7 +3218,32 @@
         }
       }
 
+      .mobile-only-shortcut {
+        display: none;
+      }
+
       @media (max-width: 768px) {
+        #viewAgents .agents-filter-bar .sidebar-search-box {
+          inline-size: 100% !important;
+        }
+        #viewAgents .catalog-chips {
+          flex-wrap: wrap;
+        }
+        #viewAgents input,
+        #viewAgents select,
+        #viewAgents textarea {
+          max-inline-size: 100%;
+          box-sizing: border-box;
+        }
+        .mobile-header-actions {
+          display: flex;
+          align-items: center;
+          gap: var(--space-8);
+          flex: none;
+        }
+        .mobile-only-shortcut {
+          display: flex;
+        }
         .app-bar {
           padding-inline: var(--space-16);
         }
@@ -3480,13 +3521,18 @@
       </div>
 
       <!-- Mobile Header Indicators (06 · Remote Mobile) -->
-      <div class="mobile-conn-badge" id="mobileConnBadge">
-        <img src="/assets/icon-wifi.svg" alt="" width="16" height="16" class="asset-icon">
-        <span id="mobileConnLabel">Lokal</span>
+      <div class="mobile-header-actions">
+        <div class="mobile-conn-badge" id="mobileConnBadge">
+          <img src="/assets/icon-wifi.svg" alt="" width="16" height="16" class="asset-icon">
+          <span id="mobileConnLabel">Lokal</span>
+        </div>
+        <button type="button" class="mobile-menu-btn" id="mobileSearchBtn" aria-label="Buka palet perintah">
+          <img src="/assets/icon-search.svg" alt="" width="16" height="16" class="asset-icon">
+        </button>
+        <button type="button" class="mobile-menu-btn" id="mobileSidebarBtn" aria-label="Buka daftar thread">
+          <img src="/assets/icon-menu.svg" alt="" width="16" height="16" class="asset-icon">
+        </button>
       </div>
-      <button type="button" class="mobile-menu-btn" id="mobileSidebarBtn" aria-label="Buka daftar thread">
-        <img src="/assets/icon-menu.svg" alt="" width="16" height="16" class="asset-icon">
-      </button>
     </header>
 
     <!-- Non-blocking Recovery Banner -->
@@ -3547,6 +3593,11 @@
               <div id="sessionGroups"></div>
               <div class="other-projects">
                 <span class="group-label">PROYEK LAIN</span>
+                <button type="button" class="other-proj-btn mobile-only-shortcut" id="shortcutCanvasBtn">
+                  <span aria-hidden="true">▣</span>
+                  <span>Live Canvas</span>
+                  <span class="other-proj-count">buka</span>
+                </button>
                 <button type="button" class="other-proj-btn" id="shortcutApprovalsBtn">
                   <span aria-hidden="true">▣</span>
                   <span>Tinjau persetujuan</span>
@@ -3795,11 +3846,13 @@
           </div>
 
           <div class="dispatch-toolbar">
-            <div class="dispatch-tabs" role="tablist" aria-label="Tampilan Dispatch">
-              <button type="button" class="chip active" role="tab" aria-selected="true" data-dispatch-tab="board">▦ Papan</button>
-              <button type="button" class="chip" role="tab" aria-selected="false" data-dispatch-tab="epics">Epics &amp; Aktivitas</button>
-              <button type="button" class="chip" role="tab" aria-selected="false" data-dispatch-tab="scheduler">Penjadwal</button>
-              <span class="chip" id="dispatchWorkspaceChip">workspace ⌄</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="dispatch-tabs" role="tablist" aria-label="Tampilan Dispatch">
+                <button type="button" class="chip active" role="tab" aria-selected="true" data-dispatch-tab="board">▦ Papan</button>
+                <button type="button" class="chip" role="tab" aria-selected="false" data-dispatch-tab="epics">Epics &amp; Aktivitas</button>
+                <button type="button" class="chip" role="tab" aria-selected="false" data-dispatch-tab="scheduler">Penjadwal</button>
+              </div>
+              <button type="button" class="chip" id="dispatchWorkspaceChip" aria-label="Buka palet perintah proyek">workspace ⌄</button>
             </div>
             <div class="dispatch-bulk">
               <span class="text-label text-muted" id="dispatchSelectedCount">0 thread dipilih</span>
@@ -3874,8 +3927,8 @@
               <p class="text-nav text-muted">Belum ada jadwal lokal aktif yang terdaftar pada daemon ini. Gunakan CLI atau HTTP API untuk menjadwalkan pemeriksaan berkala.</p>
               <div class="code-block">
                 <div class="code-head"><span>bash</span></div>
-                <pre><code>a2all-cli status
-curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
+                <pre><code id="healthSnippet">a2all-cli status
+curl -s http://__HOST__/api/health | jq .overall</code></pre>
               </div>
             </div>
           </div>
@@ -6011,7 +6064,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
       function wireDialogs() {
         const supportsClosedBy = 'closedBy' in HTMLDialogElement.prototype;
         document.querySelectorAll('dialog').forEach((dlg) => {
-          dlg.addEventListener('close', () => { dlg.returnValue = ''; });
+          dlg.addEventListener('close', () => { setTimeout(() => { dlg.returnValue = ''; }, 0); });
           if (!supportsClosedBy && dlg.getAttribute('closedby') === 'any') {
             let pressedOutside = false;
             const outside = (e) => {
@@ -6108,6 +6161,10 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
           if (b.dataset.nav === target) b.setAttribute('aria-current', 'page');
           else b.removeAttribute('aria-current');
         });
+        const activeEl = document.activeElement;
+        if (activeEl && activeEl.matches && activeEl.matches('[data-nav]') && activeEl.dataset.nav !== target) {
+          activeEl.blur();
+        }
 
         Object.entries(VIEW_ELEMENT_MAP).forEach(([key, id]) => {
           el(id)?.classList.toggle('active', key === target);
@@ -6402,7 +6459,8 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         try {
           const raw = await api('/sessions?filter=all');
           state.allSessions = (Array.isArray(raw) ? raw : []).map(normalizeSessionItem);
-          if (el('summaryTotalThreads')) el('summaryTotalThreads').textContent = `${state.allSessions.length} thread`;
+          const nonTrashedCount = state.allSessions.filter((it) => !it.session.trashed_at).length;
+          if (el('summaryTotalThreads')) el('summaryTotalThreads').textContent = `${nonTrashedCount} thread`;
           const trashCount = state.allSessions.filter((it) => !!it.session.trashed_at).length;
           if (el('otherTrashCount')) el('otherTrashCount').textContent = trashCount ? `${trashCount} item` : 'kosong';
         } catch {}
@@ -7174,7 +7232,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
           }
           return `<details class="tool-trace-card">
             <summary>
-              <div class="tool-trace-top"><span class="tool-trace-cmd">› ${esc(ev.stage || 'working')}${ev.detail ? ' — ' + esc(ev.detail) : ''}</span><span class="tool-trace-ms">aktif</span></div>
+              <div class="tool-trace-top"><span class="tool-trace-cmd">› ${esc(ev.stage || 'working')}${ev.detail ? ' — ' + esc(ev.detail) : ''}</span><span class="tool-trace-ms">${state.streaming ? 'aktif' : 'selesai'}</span></div>
               <span class="tool-trace-sub">Progres eksekusi lokal</span>
             </summary>
             <div class="tool-trace-body">${esc(ev.detail || ev.stage || '')}</div>
@@ -8091,9 +8149,11 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         const board = el('kanbanBoard');
         if (!board) return;
         const activeItems = state.allSessions.filter((it) => !it.session.trashed_at);
-        const queued = activeItems.filter((it) => !it.session.archived && !it.session.pinned && it.session.id !== state.activeSession);
-        const running = activeItems.filter((it) => !it.session.archived && (it.session.id === state.activeSession && state.streaming));
-        const review = activeItems.filter((it) => !it.session.archived && (it.session.pinned || (it.session.id === state.activeSession && !state.streaming)));
+        const isRunning = (id) => id === state.activeSession && state.streaming;
+        const hasPendingApproval = (id) => state.pendingApprovals.some((a) => a.session_id === id && (!a.approval_status || a.approval_status === 'pending'));
+        const running = activeItems.filter((it) => !it.session.archived && isRunning(it.session.id));
+        const review = activeItems.filter((it) => !it.session.archived && !isRunning(it.session.id) && (it.session.pinned || hasPendingApproval(it.session.id)));
+        const queued = activeItems.filter((it) => !it.session.archived && !isRunning(it.session.id) && !it.session.pinned && !hasPendingApproval(it.session.id));
         const done = activeItems.filter((it) => !!it.session.archived);
 
         const cols = [
@@ -8795,6 +8855,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
 
       function wireEvents() {
         wireDialogs();
+        { const hs = document.getElementById("healthSnippet"); if (hs) hs.textContent = hs.textContent.replace("__HOST__", location.host); }
 
         // Top nav & mobile bottom nav
         document.querySelectorAll('[data-nav]').forEach((b) => {
@@ -8813,8 +8874,19 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
         el('statusPill')?.addEventListener('click', () => switchView('connections'));
         el('searchBtn')?.addEventListener('click', openCommandPalette);
         el('sidebarPaletteBtn')?.addEventListener('click', openCommandPalette);
+        el('mobileSearchBtn')?.addEventListener('click', openCommandPalette);
+        el('dispatchWorkspaceChip')?.addEventListener('click', openCommandPalette);
         el('newBtn')?.addEventListener('click', () => createSession());
-        el('mobileSidebarBtn')?.addEventListener('click', () => el('appShell')?.classList.toggle('mobile-sidebar-open'));
+        el('mobileSidebarBtn')?.addEventListener('click', () => {
+          const shell = el('appShell');
+          if (!shell) return;
+          if (state.view !== 'workspace') {
+            switchView('workspace');
+            shell.classList.add('mobile-sidebar-open');
+          } else {
+            shell.classList.toggle('mobile-sidebar-open');
+          }
+        });
         el('drawerBackdrop')?.addEventListener('click', () => el('appShell')?.classList.remove('mobile-sidebar-open'));
 
         // Sidebar search & filters
@@ -8835,6 +8907,7 @@ curl -s http://127.0.0.1:4173/api/health | jq .overall</code></pre>
             loadSessions();
           });
         });
+        el('shortcutCanvasBtn')?.addEventListener('click', () => switchView('canvas'));
         el('shortcutApprovalsBtn')?.addEventListener('click', () => switchView('approvals'));
         el('shortcutAgentsBtn')?.addEventListener('click', () => switchView('agents'));
         el('approvalsRefreshBtn')?.addEventListener('click', () => loadApprovals());

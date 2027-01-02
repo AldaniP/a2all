@@ -2295,6 +2295,7 @@ impl Engine {
                 );
             }
             TurnEvent::Cancelled { reason } => {
+                let _ = self.store.finish_turn_activities(turn_id, "cancelled");
                 let _ = self.store.append_activity(
                     Some(session_id),
                     turn_id,
@@ -2306,6 +2307,7 @@ impl Engine {
                 );
             }
             TurnEvent::Error { message } => {
+                let _ = self.store.finish_turn_activities(turn_id, "error");
                 let _ = self.store.append_activity(
                     Some(session_id),
                     turn_id,
@@ -2316,10 +2318,10 @@ impl Engine {
                     "error",
                 );
             }
-            TurnEvent::Started { .. }
-            | TurnEvent::Delta { .. }
-            | TurnEvent::Thinking { .. }
-            | TurnEvent::Completed { .. } => {}
+            TurnEvent::Completed { .. } => {
+                let _ = self.store.finish_turn_activities(turn_id, "completed");
+            }
+            TurnEvent::Started { .. } | TurnEvent::Delta { .. } | TurnEvent::Thinking { .. } => {}
         }
     }
 
@@ -4412,6 +4414,30 @@ mod tests {
 
     #[tokio::test]
     async fn build_daemon_engine_registers_default_harnesses() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvClearGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvClearGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = ["FREELLMAPI_API_KEY", "OPENAI_API_KEY"]
+            .into_iter()
+            .map(|k| {
+                let prev = std::env::var_os(k);
+                std::env::remove_var(k);
+                (k, prev)
+            })
+            .collect();
+        let _guard = EnvClearGuard(saved);
+
         let dir = temp_dir("daemon-defaults");
         let engine =
             build_daemon_engine_with_config_dir(DocStore::in_memory().expect("store"), dir.clone());

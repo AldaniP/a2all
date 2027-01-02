@@ -803,6 +803,18 @@ impl DocStore {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Transition any `'running'` activity rows for `turn_id` to `final_status`.
+    pub fn finish_turn_activities(&self, turn_id: &str, final_status: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE activities SET status = ?1 WHERE turn_id = ?2 AND status = 'running'",
+                params![final_status, turn_id],
+            )
+            .map_err(db_err)?;
+        Ok(updated)
+    }
+
     /// List activity entries, newest first, optionally filtered by `session_id` and `kind`.
     pub fn list_activities(
         &self,
@@ -1960,5 +1972,68 @@ mod tests {
         let all = store.list_policy_audit(Some(sid), false, 10).unwrap();
         assert_eq!(all.len(), 3);
         assert_eq!(approvals_all[0].approval_status.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn finish_turn_activities_transitions_only_matching_turn() {
+        let store = DocStore::in_memory().expect("store");
+        let sid = store.create_session("act", "mock").expect("session");
+        store
+            .append_activity(
+                Some(sid),
+                "turn-a",
+                ActivityKind::Progress,
+                "starting",
+                "running turn a",
+                None,
+                "running",
+            )
+            .expect("a running");
+        store
+            .append_activity(
+                Some(sid),
+                "turn-a",
+                ActivityKind::Usage,
+                "Token usage",
+                "10 tokens",
+                None,
+                "completed",
+            )
+            .expect("a completed");
+        store
+            .append_activity(
+                Some(sid),
+                "turn-b",
+                ActivityKind::Progress,
+                "starting",
+                "running turn b",
+                None,
+                "running",
+            )
+            .expect("b running");
+
+        let updated = store
+            .finish_turn_activities("turn-a", "completed")
+            .expect("finish a");
+        assert_eq!(updated, 1);
+
+        let rows = store.list_activities(Some(sid), None, 10).expect("list");
+        let status_for = |turn: &str, kind: ActivityKind| {
+            rows.iter()
+                .find(|r| r.turn_id == turn && r.kind == kind)
+                .map(|r| r.status.as_str())
+        };
+        assert_eq!(
+            status_for("turn-a", ActivityKind::Progress),
+            Some("completed")
+        );
+        assert_eq!(
+            status_for("turn-a", ActivityKind::Usage),
+            Some("completed")
+        );
+        assert_eq!(
+            status_for("turn-b", ActivityKind::Progress),
+            Some("running")
+        );
     }
 }

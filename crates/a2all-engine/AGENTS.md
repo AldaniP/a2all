@@ -36,7 +36,8 @@ This crate is the daemon backend and CLI client of the a2all system.
     else `"audit_only"`), and approval/denial `TurnEvent::Progress` builders.
 - `main.rs`: `a2all-engine` binary — initializes `tracing` via
   `a2all_engine::init_logging()` (`A2ALL_LOG`, default `info`, stderr) and runs
-  a demo turn or serves the concurrent RPC daemon (`--serve`, `--db <path>`)
+  a demo turn or serves the concurrent RPC daemon (`--serve`, `--db <path>`,
+  `--socket <path>`, `-h`/`--help`; exits `2` on unknown flags or missing values)
   over a mode-`0600` Unix socket.
 - `cli.rs`: `a2all-cli` binary — streaming JSON-RPC client and interactive
   `chat` REPL with Ctrl+C cancellation and unit-tested argument parsing.

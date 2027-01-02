@@ -50,8 +50,27 @@ impl AppState {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-        let http_client = reqwest::Client::builder()
-            .timeout(UPDATE_CHECK_TIMEOUT)
+        let mut client_builder = reqwest::Client::builder().timeout(UPDATE_CHECK_TIMEOUT);
+        for var in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"] {
+            let Ok(path) = std::env::var(var) else {
+                continue;
+            };
+            let path = path.trim();
+            if path.is_empty() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) else {
+                continue;
+            };
+            for cert in certs {
+                client_builder = client_builder.add_root_certificate(cert);
+            }
+            break;
+        }
+        let http_client = client_builder
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

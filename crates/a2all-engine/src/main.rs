@@ -9,24 +9,45 @@ use std::sync::Arc;
 struct Args {
     serve: bool,
     db: Option<String>,
+    socket: Option<String>,
 }
 
-/// Parse CLI arguments: `--serve`, `--db <path>` or a positional db path.
+const USAGE: &str = "Usage: a2all-engine [--serve] [--db <path>] [--socket <path>]\n\
+                     Environment: A2ALL_SOCKET overrides the default RPC socket path.";
+
+fn take_arg_value(raw: &[String], i: &mut usize, flag: &str) -> String {
+    *i += 1;
+    match raw.get(*i) {
+        Some(val) if !val.is_empty() => val.clone(),
+        _ => {
+            eprintln!("{flag} requires a value\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Parse CLI arguments: `--serve`, `--db <path>`, `--socket <path>`, `-h`/`--help`, or a positional db path.
 fn parse_args() -> Args {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut args = Args {
         serve: false,
         db: None,
+        socket: None,
     };
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
             "--serve" => args.serve = true,
-            "--db" => {
-                i += 1;
-                args.db = raw.get(i).cloned();
+            "--db" => args.db = Some(take_arg_value(&raw, &mut i, "--db")),
+            "--socket" => args.socket = Some(take_arg_value(&raw, &mut i, "--socket")),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
             }
-            flag if flag.starts_with('-') => eprintln!("unknown flag: {flag}"),
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}\n{USAGE}");
+                std::process::exit(2);
+            }
             other => args.db = Some(other.to_string()),
         }
         i += 1;
@@ -49,7 +70,7 @@ async fn main() {
     let engine = build_daemon_engine(store);
 
     if args.serve {
-        run_server(engine).await;
+        run_server(engine, args.socket.as_deref()).await;
     } else {
         run_demo(engine).await;
     }
@@ -82,8 +103,10 @@ async fn run_demo(engine: Engine) {
 }
 
 /// Bind the Unix socket (mode 0600 on Unix) and serve the concurrent RPC service.
-async fn run_server(engine: Engine) {
-    let path = default_socket_path();
+async fn run_server(engine: Engine, socket_override: Option<&str>) {
+    let path = socket_override
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_socket_path);
     if path.exists() {
         let _ = std::fs::remove_file(&path);
     }

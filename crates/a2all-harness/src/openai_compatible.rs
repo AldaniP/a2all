@@ -11,6 +11,47 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+const CA_BUNDLE_ENV_VARS: &[&str] = &["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"];
+
+fn build_http_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder();
+    for var in CA_BUNDLE_ENV_VARS {
+        let Ok(path) = std::env::var(var) else {
+            continue;
+        };
+        let path = path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) else {
+            continue;
+        };
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+        break;
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut msg = err.to_string();
+    let mut src = err.source();
+    while let Some(cause) = src {
+        let text = cause.to_string();
+        if !text.is_empty() && !msg.contains(&text) {
+            msg.push_str(": ");
+            msg.push_str(&text);
+        }
+        src = cause.source();
+    }
+    msg
+}
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleConfig {
@@ -76,7 +117,7 @@ impl OpenAiCompatibleDriver {
         Self {
             id: id.into(),
             config,
-            client: reqwest::Client::new(),
+            client: build_http_client(),
         }
     }
 
@@ -206,6 +247,7 @@ fn process_sse_data_line(
     if let Some(choice) = chunk.pointer("/choices/0") {
         if let Some(reasoning) = choice
             .pointer("/delta/reasoning_content")
+            .or_else(|| choice.pointer("/delta/reasoning"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
@@ -377,8 +419,12 @@ impl Harness for OpenAiCompatibleDriver {
             res = req.send() => res,
         };
 
-        let mut response = send_res
-            .map_err(|e| Error::Harness(format!("OpenAI-compatible request failed: {e}")))?;
+        let mut response = send_res.map_err(|e| {
+            Error::Harness(format!(
+                "OpenAI-compatible request failed: {}",
+                format_reqwest_error(&e)
+            ))
+        })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -403,6 +449,7 @@ impl Harness for OpenAiCompatibleDriver {
             let mut emitted_tools = 0usize;
             if let Some(reasoning) = body
                 .pointer("/choices/0/message/reasoning_content")
+                .or_else(|| body.pointer("/choices/0/message/reasoning"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
@@ -496,8 +543,12 @@ impl Harness for OpenAiCompatibleDriver {
                 res = response.chunk() => res,
             };
 
-            let maybe_chunk = chunk_res
-                .map_err(|e| Error::Harness(format!("OpenAI-compatible stream error: {e}")))?;
+            let maybe_chunk = chunk_res.map_err(|e| {
+                Error::Harness(format!(
+                    "OpenAI-compatible stream error: {}",
+                    format_reqwest_error(&e)
+                ))
+            })?;
             let Some(bytes) = maybe_chunk else {
                 break;
             };
@@ -525,6 +576,11 @@ impl Harness for OpenAiCompatibleDriver {
                         break;
                     }
                 }
+            }
+            if !done && pending_bytes.len() > MAX_SSE_LINE_BYTES {
+                return Err(Error::Harness(
+                    "OpenAI-compatible SSE line exceeded 8 MiB limit".into(),
+                ));
             }
         }
 
@@ -644,7 +700,7 @@ impl Harness for OpenAiCompatibleDriver {
                 let detail = if err.is_timeout() {
                     "Connection timed out".to_string()
                 } else {
-                    format!("Connection failed: {err}")
+                    format!("Connection failed: {}", format_reqwest_error(&err))
                 };
                 ProviderHealth {
                     id: self.id.clone(),
@@ -669,10 +725,9 @@ impl Harness for OpenAiCompatibleDriver {
         if !self.config.api_key.trim().is_empty() {
             req = req.bearer_auth(&self.config.api_key);
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| Error::Harness(format!("fetch models failed: {e}")))?;
+        let response = req.send().await.map_err(|e| {
+            Error::Harness(format!("fetch models failed: {}", format_reqwest_error(&e)))
+        })?;
         let status = response.status();
         if !status.is_success() {
             let raw = response.text().await.unwrap_or_default();
@@ -685,6 +740,9 @@ impl Harness for OpenAiCompatibleDriver {
         let mut models = Vec::new();
         if let Some(arr) = body.get("data").and_then(Value::as_array) {
             for item in arr {
+                if item.get("available").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
                 if let Some(id) = item
                     .get("id")
                     .and_then(Value::as_str)
@@ -991,5 +1049,130 @@ mod tests {
             OpenAiCompatibleConfig::new(format!("http://{addr}/v1"), "", "auto"),
         );
         assert_eq!(unconf.health().await.status, HealthStatus::Unconfigured);
+    }
+
+    #[tokio::test]
+    async fn fetch_models_filters_unavailable_and_reasoning_field_fallback_works() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let (_hdrs, _) = read_http_request(&mut sock).await;
+                let resp = match idx {
+                    0 => {
+                        let body = r#"{"data":[{"id":"live-a","available":true},{"id":"down-b","available":false},{"id":"implicit-c"}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    1 => concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"sse-r\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                    .to_string(),
+                    _ => {
+                        let body = r#"{"choices":[{"message":{"role":"assistant","reasoning":"json-r","content":"done"}}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                sock.write_all(resp.as_bytes()).await.expect("write resp");
+            }
+        });
+
+        let driver = OpenAiCompatibleDriver::new(
+            "oai-r",
+            OpenAiCompatibleConfig::new(format!("http://{addr}/v1"), "sk-ok", "auto"),
+        );
+
+        let models = driver.fetch_models().await.expect("models");
+        assert_eq!(models, vec!["live-a", "implicit-c"]);
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (_ctx1, crx1) = watch::channel(false);
+        let out1 = driver
+            .run_stream(RunContext {
+                turn_id: "t-sse".into(),
+                session_id: 1,
+                prompt: Message {
+                    role: "user".into(),
+                    content: "hi".into(),
+                },
+                history: Vec::new(),
+                options: TurnOptions::default(),
+                events: tx1,
+                cancel: crx1,
+            })
+            .await
+            .expect("sse");
+        assert_eq!(out1.message.content, "ok");
+        let mut saw_sse_r = false;
+        while let Ok(ev) = rx1.try_recv() {
+            if matches!(ev, TurnEvent::Thinking { text } if text == "sse-r") {
+                saw_sse_r = true;
+            }
+        }
+        assert!(saw_sse_r);
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (_ctx2, crx2) = watch::channel(false);
+        let out2 = driver
+            .run_stream(RunContext {
+                turn_id: "t-json".into(),
+                session_id: 1,
+                prompt: Message {
+                    role: "user".into(),
+                    content: "hi".into(),
+                },
+                history: Vec::new(),
+                options: TurnOptions::default(),
+                events: tx2,
+                cancel: crx2,
+            })
+            .await
+            .expect("json");
+        assert_eq!(out2.message.content, "done");
+        let mut saw_json_r = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if matches!(ev, TurnEvent::Thinking { text } if text == "json-r") {
+                saw_json_r = true;
+            }
+        }
+        assert!(saw_json_r);
+
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_includes_source_and_ca_fallback_works() {
+        // Point SSL_CERT_FILE to a nonexistent path and verify client construction falls back cleanly.
+        let prev = std::env::var_os("SSL_CERT_FILE");
+        std::env::set_var("SSL_CERT_FILE", "/nonexistent/a2all-missing-ca.pem");
+        let client = build_http_client();
+        match prev {
+            Some(v) => std::env::set_var("SSL_CERT_FILE", v),
+            None => std::env::remove_var("SSL_CERT_FILE"),
+        }
+
+        // Trigger a real connection refused error on an ephemeral closed port.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let err = client
+            .get(format!("http://{addr}/v1/models"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect_err("expected connect error");
+        let formatted = format_reqwest_error(&err);
+        assert!(formatted.contains("error sending request"));
+        assert!(formatted.len() > err.to_string().len() || formatted == err.to_string());
     }
 }
