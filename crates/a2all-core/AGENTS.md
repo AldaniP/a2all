@@ -4,12 +4,12 @@ This crate defines shared interfaces, errors, and common types across all a2all 
 
 ## Responsibilities
 - Define the core `Error` and `Result` types.
-- Provide data models for agent messages, capabilities, attachments, token usage, routing policies, turn options, provider health, activities, streaming turn events, and session settings.
+- Provide data models for agent messages, capabilities, attachments, token usage, turn options, provider health, activities, streaming turn events, and session settings.
 - Maintain minimal external dependencies (`thiserror`, `serde`, `serde_json` only).
 
 ## Key Types
 - `Error`, `Result<T>`, `Message`, `HarnessCapability`, `run_harness_check()`
-- `Attachment`, `TokenUsage`, `RoutingPolicy`, `TurnOptions`
+- `Attachment`, `TokenUsage`, `TurnOptions`
 - `HealthStatus`, `ProviderHealth`
 - `ActivityKind` (with `as_str`, `Display`, `FromStr`), `ActivityEntry`
 - `TurnEvent` (tagged with `type`, `snake_case`)

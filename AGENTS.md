@@ -14,10 +14,11 @@ This repository is the source of truth for the a2all AI harness.
 ## Workspace Structure
 - `crates/a2all-core`: Shared types, errors, and common logic.
 - `crates/a2all-harness`: The universal `Harness` trait and all agent drivers.
-- `crates/a2all-doc`: Durable SQLite persistence for sessions and messages.
+- `crates/a2all-doc`: Durable SQLite persistence for sessions, messages, activities, and usage logs.
 - `crates/a2all-rpc`: JSON-RPC 2.0 transport over Unix domain sockets.
-- `crates/a2all-plugin`: plugin hooks and registry for engine customization.
+- `crates/a2all-plugin`: Plugin hooks and registry for engine customization.
 - `crates/a2all-engine`: Daemon backend (engine runtime + RPC service + CLI).
+- `crates/a2all-gui`: Minimalist 2-view web GUI (`Workspace` + `Pengaturan`) on top of the RPC daemon.
 
 ## Roadmap
 - [x] Core types, harness trait, SQLite doc store, engine turn loop.
@@ -25,4 +26,4 @@ This repository is the source of truth for the a2all AI harness.
 - [x] Claude Code driver (`stream-json`) with pure parser + tests.
 - [x] ACP driver (JSON-RPC session core + stdio adapter).
 - [x] Plugin system (registry + hooks wired into engine turns).
-- [ ] GUI (Tauri) on top of the RPC daemon.
+- [x] Simplified 2-view web GUI (`Workspace` + `Pengaturan`) and macOS app bundle on top of the RPC daemon.

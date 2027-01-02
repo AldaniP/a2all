@@ -11,12 +11,10 @@ pub mod acp;
 pub mod claude_code;
 pub mod openai_compatible;
 pub(crate) mod proc;
-pub mod sandbox;
 
 pub use acp::{drive_session, drive_session_stream, AcpConfig, AcpDriver};
 pub use claude_code::{parse_stream_event, parse_stream_json, ClaudeCodeConfig, ClaudeCodeDriver};
 pub use openai_compatible::{build_messages, OpenAiCompatibleConfig, OpenAiCompatibleDriver};
-pub use sandbox::{landlock_supported, ResourceLimits, SandboxConfig};
 
 /// Context passed to [`Harness::run_stream`] for a single turn.
 #[derive(Debug, Clone)]

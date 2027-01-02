@@ -137,7 +137,7 @@ fn usage() {
          status                              engine status\n  \
          health                              engine, DB, harness, and provider health\n  \
          harnesses                           list registered harnesses\n  \
-         providers                           list configured providers and routing\n  \
+         providers                           list configured providers\n  \
          usage [session-id]                  show token usage and latency summary\n  \
          activities [session-id]             list recorded tool/turn activity\n  \
          sessions                            list sessions\n  \

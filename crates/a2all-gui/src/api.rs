@@ -277,24 +277,6 @@ struct ExportQuery {
 }
 
 #[derive(Deserialize, Default)]
-struct ApprovalsQuery {
-    session_id: Option<i64>,
-    include_resolved: Option<bool>,
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct ResolveApprovalRequest {
-    allow: bool,
-}
-
-#[derive(Deserialize, Default)]
-struct PolicyAuditQuery {
-    session_id: Option<i64>,
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize, Default)]
 struct ActivitiesQuery {
     session_id: Option<i64>,
     kind: Option<String>,
@@ -1020,63 +1002,6 @@ async fn activities_handler(
     }
 }
 
-async fn approvals_list_handler(
-    State(state): State<AppState>,
-    Query(query): Query<ApprovalsQuery>,
-) -> (StatusCode, JsonResp<Value>) {
-    let mut params = json!({});
-    if let Some(session_id) = query.session_id {
-        params["session_id"] = json!(session_id);
-    }
-    if let Some(include_resolved) = query.include_resolved {
-        params["include_resolved"] = json!(include_resolved);
-    }
-    if let Some(limit) = query.limit {
-        params["limit"] = json!(limit);
-    }
-    match rpc_call(&state, "approval.list", Some(params)).await {
-        Ok(v) => (StatusCode::OK, JsonResp(v)),
-        Err(err) => err.into_http(),
-    }
-}
-
-async fn approval_resolve_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<ResolveApprovalRequest>,
-) -> (StatusCode, JsonResp<Value>) {
-    if id.trim().is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "approval id is required");
-    }
-    match rpc_call(
-        &state,
-        "approval.resolve",
-        Some(json!({ "id": id, "allow": req.allow })),
-    )
-    .await
-    {
-        Ok(v) => (StatusCode::OK, JsonResp(v)),
-        Err(err) => err.into_http(),
-    }
-}
-
-async fn policy_audit_handler(
-    State(state): State<AppState>,
-    Query(query): Query<PolicyAuditQuery>,
-) -> (StatusCode, JsonResp<Value>) {
-    let mut params = json!({});
-    if let Some(session_id) = query.session_id {
-        params["session_id"] = json!(session_id);
-    }
-    if let Some(limit) = query.limit {
-        params["limit"] = json!(limit);
-    }
-    match rpc_call(&state, "policy.audit", Some(params)).await {
-        Ok(v) => (StatusCode::OK, JsonResp(v)),
-        Err(err) => err.into_http(),
-    }
-}
-
 fn path_to_slash_string(path: &FsPath) -> String {
     path.components()
         .filter_map(|c| match c {
@@ -1384,11 +1309,6 @@ async fn provider_get_handler(State(state): State<AppState>) -> (StatusCode, Jso
         let temperature = primary.and_then(|p| p.get("temperature")).cloned();
         let max_tokens = primary.and_then(|p| p.get("max_tokens")).cloned();
         let system_prompt = primary.and_then(|p| p.get("system_prompt")).cloned();
-        let routing_policy = sanitized
-            .get("routing_policy")
-            .and_then(Value::as_str)
-            .unwrap_or("manual");
-
         return (
             StatusCode::OK,
             JsonResp(json!({
@@ -1399,7 +1319,6 @@ async fn provider_get_handler(State(state): State<AppState>) -> (StatusCode, Jso
                 "max_tokens": max_tokens,
                 "system_prompt": system_prompt,
                 "providers": providers,
-                "routing_policy": routing_policy,
             })),
         );
     }
@@ -1434,7 +1353,6 @@ async fn provider_get_handler(State(state): State<AppState>) -> (StatusCode, Jso
                     "max_tokens": primary.and_then(|p| p.get("max_tokens")).cloned(),
                     "system_prompt": primary.and_then(|p| p.get("system_prompt")).cloned(),
                     "providers": safe_providers,
-                    "routing_policy": cfg.get("routing_policy").and_then(Value::as_str).unwrap_or("manual"),
                 })),
             );
         }
@@ -1452,7 +1370,6 @@ async fn provider_get_handler(State(state): State<AppState>) -> (StatusCode, Jso
                 "max_tokens": cfg.get("max_tokens").cloned(),
                 "system_prompt": cfg.get("system_prompt").cloned(),
                 "providers": [],
-                "routing_policy": "manual",
             })),
         );
     }
@@ -1464,7 +1381,6 @@ async fn provider_get_handler(State(state): State<AppState>) -> (StatusCode, Jso
             "base_url": DEFAULT_BASE_URL,
             "model": DEFAULT_MODEL,
             "providers": [],
-            "routing_policy": "manual",
         })),
     )
 }
@@ -1630,29 +1546,6 @@ async fn providers_usage_handler(
 ) -> (StatusCode, JsonResp<Value>) {
     let params = query.session_id.map(|id| json!({ "session_id": id }));
     match rpc_call(&state, "provider.usage", params).await {
-        Ok(v) => (StatusCode::OK, JsonResp(v)),
-        Err(err) => err.into_http(),
-    }
-}
-
-async fn providers_routing_get_handler(
-    State(state): State<AppState>,
-) -> (StatusCode, JsonResp<Value>) {
-    match rpc_call(&state, "provider.routing.get", None).await {
-        Ok(v) => (StatusCode::OK, JsonResp(v)),
-        Err(err) => err.into_http(),
-    }
-}
-
-async fn providers_routing_post_handler(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> (StatusCode, JsonResp<Value>) {
-    let params = match parse_optional_json_object(&body) {
-        Ok(v) => v,
-        Err(err) => return err,
-    };
-    match rpc_call(&state, "provider.routing.set", Some(params)).await {
         Ok(v) => (StatusCode::OK, JsonResp(v)),
         Err(err) => err.into_http(),
     }
@@ -1895,12 +1788,6 @@ pub fn routes(state: AppState) -> Router<()> {
         .route("/api/run", post(run_handler))
         .route("/api/run/stream", post(run_stream_handler))
         .route("/api/activities", get(activities_handler))
-        .route("/api/approvals", get(approvals_list_handler))
-        .route(
-            "/api/approvals/{id}/resolve",
-            post(approval_resolve_handler),
-        )
-        .route("/api/policy/audit", get(policy_audit_handler))
         .route("/api/workspace/files", get(workspace_files_handler))
         .route("/api/attachments/read", post(read_attachment_handler))
         .route(
@@ -1912,10 +1799,6 @@ pub fn routes(state: AppState) -> Router<()> {
         .route("/api/providers", get(providers_list_handler))
         .route("/api/providers/models", get(providers_models_handler))
         .route("/api/providers/usage", get(providers_usage_handler))
-        .route(
-            "/api/providers/routing",
-            get(providers_routing_get_handler).post(providers_routing_post_handler),
-        )
         .route("/api/updates/check", get(updates_check_handler))
         .with_state(state)
 }
@@ -1955,18 +1838,11 @@ pub async fn asset_handler(Path(name): Path<String>) -> Response {
     let body = match name.as_str() {
         "nav-grid-active.svg" => include_str!("../dist/assets/nav-grid-active.svg"),
         "nav-grid.svg" => include_str!("../dist/assets/nav-grid.svg"),
-        "nav-board-active.svg" => include_str!("../dist/assets/nav-board-active.svg"),
-        "nav-board.svg" => include_str!("../dist/assets/nav-board.svg"),
-        "nav-canvas-active.svg" => include_str!("../dist/assets/nav-canvas-active.svg"),
-        "nav-canvas.svg" => include_str!("../dist/assets/nav-canvas.svg"),
-        "nav-agents-active.svg" => include_str!("../dist/assets/nav-agents-active.svg"),
-        "nav-agents.svg" => include_str!("../dist/assets/nav-agents.svg"),
         "nav-link-active.svg" => include_str!("../dist/assets/nav-link-active.svg"),
         "nav-link.svg" => include_str!("../dist/assets/nav-link.svg"),
         "icon-search.svg" => include_str!("../dist/assets/icon-search.svg"),
         "icon-shield.svg" => include_str!("../dist/assets/icon-shield.svg"),
         "status-running.svg" => include_str!("../dist/assets/status-running.svg"),
-        "status-waiting.svg" => include_str!("../dist/assets/status-waiting.svg"),
         "icon-wifi.svg" => include_str!("../dist/assets/icon-wifi.svg"),
         "icon-menu.svg" => include_str!("../dist/assets/icon-menu.svg"),
         _ => return StatusCode::NOT_FOUND.into_response(),
@@ -2105,67 +1981,8 @@ mod tests {
                         json!({ "session_id": 7, "harness_id": "mock", "turn_id": "t1", "message": { "role": "assistant", "content": "Hello world" }, "cancelled": false }),
                     )
                 }
-                "approval.list" => Ok(json!({
-                    "approvals": [{
-                        "id": 1,
-                        "approval_id": "apr-1",
-                        "session_id": params.get("session_id").and_then(Value::as_i64).unwrap_or(7),
-                        "turn_id": "t1",
-                        "harness_id": "mock",
-                        "tool_name": "write_file",
-                        "action_kind": "write_file",
-                        "target": "src/main.rs",
-                        "decision": "ask",
-                        "reason": "write outside auto-allow",
-                        "rule_id": "default-write",
-                        "policy_mode": "audit_only",
-                        "approval_status": "pending",
-                        "timestamp_ms": 1700000000000i64,
-                        "created_at": "2027-01-01T00:00:00Z"
-                    }]
-                })),
-                "approval.resolve" => {
-                    let id = params["id"].as_str().unwrap_or("");
-                    if id == "missing" || id == "already-resolved" {
-                        Err(invalid_params(format!("approval `{id}` is not pending")))
-                    } else {
-                        let allow = params["allow"].as_bool().unwrap_or(false);
-                        let status = if allow { "approved" } else { "denied" };
-                        Ok(json!({
-                            "id": id,
-                            "allowed": allow,
-                            "status": status,
-                            "active": true,
-                            "entry": {
-                                "id": 1,
-                                "approval_id": id,
-                                "action_kind": "write_file",
-                                "target": "src/main.rs",
-                                "decision": "ask",
-                                "policy_mode": "enforce",
-                                "approval_status": status
-                            }
-                        }))
-                    }
-                }
-                "policy.audit" => Ok(json!({
-                    "entries": [{
-                        "id": 2,
-                        "session_id": params.get("session_id").and_then(Value::as_i64).unwrap_or(7),
-                        "tool_name": "run_command",
-                        "action_kind": "run_command",
-                        "target": "echo [REDACTED]",
-                        "decision": "deny",
-                        "reason": "denied by rule",
-                        "rule_id": "deny-cmd",
-                        "policy_mode": "audit_only",
-                        "timestamp_ms": 1700000001000i64,
-                        "created_at": "2027-01-01T00:00:01Z"
-                    }]
-                })),
                 "provider.list" => Ok(json!({
                     "providers": [{ "id": "freellmapi", "has_api_key": true, "api_key": "raw-secret", "base_url": "http://127.0.0.1:31415/v1", "model": "gpt-4o" }],
-                    "routing_policy": "default_provider",
                     "default_provider_id": "freellmapi"
                 })),
                 _ => Err(method_not_found(method)),
@@ -2635,18 +2452,11 @@ mod tests {
         let expected = [
             "nav-grid-active.svg",
             "nav-grid.svg",
-            "nav-board-active.svg",
-            "nav-board.svg",
-            "nav-canvas-active.svg",
-            "nav-canvas.svg",
-            "nav-agents-active.svg",
-            "nav-agents.svg",
             "nav-link-active.svg",
             "nav-link.svg",
             "icon-search.svg",
             "icon-shield.svg",
             "status-running.svg",
-            "status-waiting.svg",
             "icon-wifi.svg",
             "icon-menu.svg",
         ];
@@ -2675,12 +2485,24 @@ mod tests {
             assert!(body.contains("<svg"), "asset {name} body missing <svg");
         }
 
-        let missing = client
-            .get(format!("{base}/assets/missing.svg"))
-            .send()
-            .await
-            .expect("missing asset");
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        for removed in [
+            "missing.svg",
+            "nav-board.svg",
+            "nav-canvas.svg",
+            "nav-agents.svg",
+            "status-waiting.svg",
+        ] {
+            let missing = client
+                .get(format!("{base}/assets/{removed}"))
+                .send()
+                .await
+                .expect("removed asset");
+            assert_eq!(
+                missing.status(),
+                StatusCode::NOT_FOUND,
+                "{removed} should 404"
+            );
+        }
 
         std::env::remove_var("A2ALL_GUI_TOKEN");
         server.abort();
@@ -2759,7 +2581,7 @@ mod tests {
     }
 
     #[test]
-    fn index_html_bundles_fonts_without_google_fonts() {
+    fn index_html_is_minimal_two_view_workspace_and_settings() {
         let html = include_str!("../dist/index.html");
         assert!(!html.contains("fonts.googleapis.com"));
         assert!(!html.contains("fonts.gstatic.com"));
@@ -2770,169 +2592,72 @@ mod tests {
         ] {
             assert!(html.contains(f), "missing @font-face for {f}");
         }
-        assert!(html.contains("font-display: swap"));
-        assert!(html.contains("prefers-reduced-motion"));
-        assert!(html.contains(r#"id="recoveryBanner" role="alert""#));
-        assert!(html.contains(".palette-input-wrap:focus-within"));
-        assert!(html.contains(".browser-url-input:focus-within"));
-        assert!(html.contains(r#"id="sidebarPaletteBtn" title="Palet perintah (⌘K)" aria-label="#));
-        for nav in [
-            "Workspace (⌘1)",
-            "Dispatch (⌘2)",
-            "Live Canvas (⌘3)",
-            "Agent Hub (⌘4)",
-            "Koneksi (⌘5)",
+        for needle in [
+            "font-display: swap",
+            "prefers-reduced-motion",
+            r#"id="recoveryBanner" role="alert""#,
+            r#"id="viewWorkspace""#,
+            r#"id="viewSettings""#,
+            r#"id="workspaceLayout" class="workspace-layout inspector-hidden""#,
+            r#"id="toggleInspectorBtn""#,
+            r#"id="inspectorPanel""#,
+            r#"data-tab="diff""#,
+            r#"data-tab="files""#,
+            r#"aria-label="Workspace (⌘1)""#,
+            r#"aria-label="Pengaturan (⌘2)""#,
+            "window.a2allHost",
+        ] {
+            assert!(html.contains(needle), "dist/index.html missing {needle}");
+        }
+        for forbidden in [
+            "viewDispatch",
+            "viewCanvas",
+            "viewAgents",
+            "viewApprovals",
+            "commitPushDraftBtn",
+            "createPrDraftBtn",
+            "modePlanBtn",
+            "reasoningBtn",
+            "BYOA_CATALOG",
+            "/api/approvals",
+            "/api/policy/audit",
+            "/api/providers/routing",
+            r#"data-tab="terminal""#,
+            r#"data-tab="report""#,
         ] {
             assert!(
-                html.contains(&format!(r#"aria-label="{nav}""#)),
-                "missing nav aria-label {nav}"
+                !html.contains(forbidden),
+                "dist/index.html should not contain removed feature {forbidden}"
             );
         }
     }
 
     #[tokio::test]
-    async fn approvals_and_policy_audit_routes_forward_and_gate_auth() {
+    async fn removed_routes_return_404() {
         let _guard = ENV_LOCK.lock().await;
-        std::env::set_var("A2ALL_GUI_TOKEN", "top-secret");
-
-        let dir = temp_dir("approvals");
-        let sock = dir.join("engine.sock");
-        let (calls, rpc_task) = spawn_mock_rpc(&sock).await;
-        let state = AppState::new(sock).with_workspace_root(dir.clone());
+        std::env::remove_var("A2ALL_GUI_TOKEN");
+        let dir = temp_dir("removed-routes");
+        let state = AppState::new(dir.join("missing.sock")).with_workspace_root(dir.clone());
         let (base, server) = spawn_gui_server(state).await;
         let client = reqwest::Client::new();
 
-        // All three routes stay strictly behind /api/* bearer auth.
-        for req in [
-            client.get(format!("{base}/api/approvals")),
-            client
-                .post(format!("{base}/api/approvals/apr-1/resolve"))
-                .json(&json!({ "allow": true })),
-            client.get(format!("{base}/api/policy/audit")),
+        for (method, path) in [
+            ("GET", "/api/approvals"),
+            ("POST", "/api/approvals/apr-1/resolve"),
+            ("GET", "/api/policy/audit"),
+            ("GET", "/api/providers/routing"),
+            ("POST", "/api/providers/routing"),
         ] {
-            let resp = req.send().await.expect("unauth request");
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            let req = if method == "POST" {
+                client.post(format!("{base}{path}")).json(&json!({}))
+            } else {
+                client.get(format!("{base}{path}"))
+            };
+            let resp = req.send().await.expect("removed route");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
         }
 
-        // GET /api/approvals forwards query parameters.
-        let listed = client
-            .get(format!(
-                "{base}/api/approvals?session_id=7&include_resolved=true&limit=25"
-            ))
-            .bearer_auth("top-secret")
-            .send()
-            .await
-            .expect("approvals list");
-        assert_eq!(listed.status(), StatusCode::OK);
-        let listed_json: Value = listed.json().await.expect("json");
-        assert_eq!(listed_json["approvals"][0]["approval_id"], "apr-1");
-        assert_eq!(listed_json["approvals"][0]["policy_mode"], "audit_only");
-
-        // POST /api/approvals/{id}/resolve (allow & deny).
-        let approved = client
-            .post(format!("{base}/api/approvals/apr-1/resolve"))
-            .bearer_auth("top-secret")
-            .json(&json!({ "allow": true }))
-            .send()
-            .await
-            .expect("resolve allow");
-        assert_eq!(approved.status(), StatusCode::OK);
-        let approved_json: Value = approved.json().await.expect("json");
-        assert_eq!(approved_json["status"], "approved");
-        assert_eq!(approved_json["allowed"], true);
-        assert_eq!(approved_json["active"], true);
-
-        let denied = client
-            .post(format!("{base}/api/approvals/apr-2/resolve"))
-            .bearer_auth("top-secret")
-            .json(&json!({ "allow": false }))
-            .send()
-            .await
-            .expect("resolve deny");
-        assert_eq!(denied.status(), StatusCode::OK);
-        assert_eq!(
-            denied.json::<Value>().await.expect("json")["status"],
-            "denied"
-        );
-
-        // Missing/already-resolved maps -32602 -> HTTP 400 with structured error JSON.
-        let missing = client
-            .post(format!("{base}/api/approvals/already-resolved/resolve"))
-            .bearer_auth("top-secret")
-            .json(&json!({ "allow": true }))
-            .send()
-            .await
-            .expect("resolve already-resolved");
-        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
-        let missing_json: Value = missing.json().await.expect("json");
-        assert_eq!(missing_json["code"], INVALID_PARAMS);
-        assert!(missing_json["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("not pending"));
-
-        // Blank path segment (whitespace-only) rejected before RPC.
-        let blank = client
-            .post(format!("{base}/api/approvals/%20%20/resolve"))
-            .bearer_auth("top-secret")
-            .json(&json!({ "allow": true }))
-            .send()
-            .await
-            .expect("resolve blank");
-        assert_eq!(blank.status(), StatusCode::BAD_REQUEST);
-
-        // GET /api/policy/audit forwards session_id and limit.
-        let audit = client
-            .get(format!("{base}/api/policy/audit?session_id=7&limit=50"))
-            .bearer_auth("top-secret")
-            .send()
-            .await
-            .expect("policy audit");
-        assert_eq!(audit.status(), StatusCode::OK);
-        let audit_json: Value = audit.json().await.expect("json");
-        assert_eq!(audit_json["entries"][0]["decision"], "deny");
-        assert_eq!(audit_json["entries"][0]["policy_mode"], "audit_only");
-
-        let recorded = calls.lock().await;
-        assert!(recorded.iter().any(|(m, p)| {
-            m == "approval.list"
-                && p["session_id"] == 7
-                && p["include_resolved"] == true
-                && p["limit"] == 25
-        }));
-        assert!(recorded
-            .iter()
-            .any(|(m, p)| { m == "approval.resolve" && p["id"] == "apr-1" && p["allow"] == true }));
-        assert!(recorded
-            .iter()
-            .any(|(m, p)| { m == "policy.audit" && p["session_id"] == 7 && p["limit"] == 50 }));
-        drop(recorded);
-
-        std::env::remove_var("A2ALL_GUI_TOKEN");
         server.abort();
-        rpc_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn index_html_handles_approvals_and_policy_audit() {
-        let html = include_str!("../dist/index.html");
-        for needle in [
-            r#"id="viewApprovals""#,
-            "Tinjau persetujuan",
-            "Tinjau permintaan izin tulis",
-            "approval_required",
-            "approval_resolved",
-            "policy_denied",
-            "audit saja",
-            "Tunda",
-            "Izinkan",
-            "/approvals",
-            "/policy/audit",
-            "policy_mode",
-            r#"role="alert""#,
-        ] {
-            assert!(html.contains(needle), "dist/index.html missing {needle}");
-        }
     }
 }

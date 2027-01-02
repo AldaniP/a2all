@@ -44,16 +44,6 @@ pub struct TokenUsage {
     pub model: Option<String>,
 }
 
-/// How the engine selects a provider/harness for a turn.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RoutingPolicy {
-    #[default]
-    Manual,
-    DefaultProvider,
-    PriorityFallback,
-}
-
 /// Per-turn execution options passed to a harness driver.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TurnOptions {
@@ -67,8 +57,6 @@ pub struct TurnOptions {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
-    #[serde(default)]
-    pub routing_policy: Option<RoutingPolicy>,
 }
 
 /// Health classification for a configured provider/harness.
@@ -298,21 +286,6 @@ mod tests {
     }
 
     #[test]
-    fn routing_policy_serde_roundtrip() {
-        assert_eq!(RoutingPolicy::default(), RoutingPolicy::Manual);
-        for (policy, expected) in [
-            (RoutingPolicy::Manual, "\"manual\""),
-            (RoutingPolicy::DefaultProvider, "\"default_provider\""),
-            (RoutingPolicy::PriorityFallback, "\"priority_fallback\""),
-        ] {
-            let json = serde_json::to_string(&policy).expect("serialize");
-            assert_eq!(json, expected);
-            let parsed: RoutingPolicy = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(policy, parsed);
-        }
-    }
-
-    #[test]
     fn turn_options_serde_roundtrip_and_defaults() {
         let empty: TurnOptions = serde_json::from_str("{}").expect("defaults");
         assert_eq!(empty, TurnOptions::default());
@@ -329,7 +302,6 @@ mod tests {
                 content: "fn main() {}".into(),
                 size_bytes: 12,
             }],
-            routing_policy: Some(RoutingPolicy::PriorityFallback),
         };
         let json = serde_json::to_string(&opts).expect("serialize");
         let parsed: TurnOptions = serde_json::from_str(&json).expect("deserialize");
