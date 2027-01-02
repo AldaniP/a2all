@@ -11,6 +11,17 @@ on:
         required: false
         default: ''
         type: string
+  workflow_call:
+    inputs:
+      release_tag:
+        description: SemVer release tag (e.g. v1.1.0) to build and publish
+        required: true
+        type: string
+      target_commitish:
+        description: Exact commit SHA to check out and tag on release
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -37,6 +48,8 @@ jobs:
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_commitish || github.sha }}
       - name: Resolve release metadata
         id: meta
         env:
@@ -129,6 +142,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_commitish || github.sha }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo
@@ -262,6 +277,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ inputs.target_commitish || github.sha }}
+          name: a2all ${{ steps.meta.outputs.tag }}
+          make_latest: "true"
           files: |
             dist/a2all-macos-arm64.dmg
             dist/a2all-macos-arm64.dmg.sha256

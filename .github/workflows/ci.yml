@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Test workspace
@@ -30,6 +34,8 @@ jobs:
         run: bash -n scripts/build_macos.sh
       - name: Smoke-test macOS icon generator
         run: python3 scripts/generate_macos_icon.py --out /tmp/a2all-assets
+      - name: Test release version script
+        run: python3 scripts/next_release_version.py --self-test
 
   dmg-smoke:
     name: Build macOS universal DMG
@@ -58,3 +64,36 @@ jobs:
           path: |
             dist/a2all-macos-universal.dmg
             dist/a2all-macos-universal.dmg.sha256
+
+  prepare-release:
+    name: Prepare auto-release
+    needs: [test, dmg-smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.ver.outputs.should_release }}
+      next_tag: ${{ steps.ver.outputs.next_tag }}
+      next_version: ${{ steps.ver.outputs.next_version }}
+      bump: ${{ steps.ver.outputs.bump }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Compute next release version
+        id: ver
+        run: python3 scripts/next_release_version.py --github-output "$GITHUB_OUTPUT"
+
+  auto-release:
+    name: Publish new release
+    needs: [prepare-release]
+    if: needs.prepare-release.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-dmg.yml
+    with:
+      release_tag: ${{ needs.prepare-release.outputs.next_tag }}
+      target_commitish: ${{ github.sha }}
+    secrets: inherit
