@@ -34,6 +34,8 @@ jobs:
         run: bash -n scripts/build_macos.sh
       - name: Smoke-test macOS icon generator
         run: python3 scripts/generate_macos_icon.py --out /tmp/a2all-assets
+      - name: Verify app icon transparent corners
+        run: python3 scripts/generate_macos_icon.py --verify-png assets/a2all-app-icon-figma.png
       - name: Test release version script
         run: python3 scripts/next_release_version.py --self-test
 

@@ -329,27 +329,135 @@ def render_dmg_background(width: int = DMG_WIDTH, height: int = DMG_HEIGHT) -> b
     return bytes(buf)
 
 
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def verify_transparent_corners(path: str) -> None:
+    """Verify an 8-bit non-interlaced RGBA PNG has alpha == 0 at all four corners."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{path}: not a valid PNG file")
+
+    pos = 8
+    ihdr = None
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        chunk_start = pos + 8
+        chunk_end = chunk_start + length
+        if chunk_end + 4 > len(data):
+            raise ValueError(f"{path}: truncated PNG chunk {ctype!r}")
+        cdata = data[chunk_start:chunk_end]
+        pos = chunk_end + 4
+        if ctype == b"IHDR":
+            ihdr = struct.unpack(">IIBBBBB", cdata)
+        elif ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"IEND":
+            break
+
+    if ihdr is None:
+        raise ValueError(f"{path}: missing IHDR chunk")
+    width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
+    if bit_depth != 8 or color_type != 6 or compression != 0 or filter_method != 0 or interlace != 0:
+        raise ValueError(
+            f"{path}: expected 8-bit non-interlaced RGBA PNG "
+            f"(got bit_depth={bit_depth}, color_type={color_type}, interlace={interlace})"
+        )
+
+    bpp = 4
+    stride = width * bpp
+    raw = zlib.decompress(bytes(idat))
+    expected_len = height * (1 + stride)
+    if len(raw) != expected_len:
+        raise ValueError(f"{path}: unexpected decompressed size {len(raw)} != {expected_len}")
+
+    prev_row = bytearray(stride)
+    cur_row = bytearray(stride)
+    corner_alphas = {}
+    offset = 0
+    for y in range(height):
+        filt = raw[offset]
+        offset += 1
+        scan = raw[offset : offset + stride]
+        offset += stride
+        if filt == 0:
+            cur_row[:] = scan
+        elif filt == 1:
+            for i in range(stride):
+                left = cur_row[i - bpp] if i >= bpp else 0
+                cur_row[i] = (scan[i] + left) & 0xFF
+        elif filt == 2:
+            for i in range(stride):
+                cur_row[i] = (scan[i] + prev_row[i]) & 0xFF
+        elif filt == 3:
+            for i in range(stride):
+                left = cur_row[i - bpp] if i >= bpp else 0
+                up = prev_row[i]
+                cur_row[i] = (scan[i] + ((left + up) >> 1)) & 0xFF
+        elif filt == 4:
+            for i in range(stride):
+                left = cur_row[i - bpp] if i >= bpp else 0
+                up = prev_row[i]
+                up_left = prev_row[i - bpp] if i >= bpp else 0
+                cur_row[i] = (scan[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            raise ValueError(f"{path}: unsupported PNG filter type {filt} at row {y}")
+
+        if y == 0:
+            corner_alphas["top-left"] = cur_row[3]
+            corner_alphas["top-right"] = cur_row[stride - 1]
+        if y == height - 1:
+            corner_alphas["bottom-left"] = cur_row[3]
+            corner_alphas["bottom-right"] = cur_row[stride - 1]
+        prev_row, cur_row = cur_row, prev_row
+
+    opaque = {k: v for k, v in corner_alphas.items() if v != 0}
+    if opaque:
+        raise ValueError(f"{path}: corners must be transparent (alpha=0), got {opaque}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate a2all macOS iconset and DMG background PNGs.")
-    parser.add_argument("--out", required=True, help="Output directory for a2all.iconset/ and dmg-background.png")
+    parser.add_argument("--out", help="Output directory for a2all.iconset/ and dmg-background.png")
+    parser.add_argument("--verify-png", help="Verify an 8-bit RGBA PNG has transparent corners (alpha=0)")
     args = parser.parse_args()
 
-    out_dir = os.path.abspath(args.out)
-    iconset_dir = os.path.join(out_dir, "a2all.iconset")
-    os.makedirs(iconset_dir, exist_ok=True)
+    if not args.out and not args.verify_png:
+        parser.error("at least one of --out or --verify-png is required")
 
-    # Render each unique dimension once and reuse for @1x/@2x duplicates.
-    rendered_cache = {}
-    for filename, size in ICONSET_SPECS:
-        if size not in rendered_cache:
-            rendered_cache[size] = render_icon(size)
-        _write_png(os.path.join(iconset_dir, filename), size, size, rendered_cache[size])
+    if args.verify_png:
+        verify_transparent_corners(args.verify_png)
+        print(f"Verified transparent corners for {args.verify_png}")
 
-    dmg_bg_path = os.path.join(out_dir, "dmg-background.png")
-    _write_png(dmg_bg_path, DMG_WIDTH, DMG_HEIGHT, render_dmg_background(DMG_WIDTH, DMG_HEIGHT))
+    if args.out:
+        out_dir = os.path.abspath(args.out)
+        iconset_dir = os.path.join(out_dir, "a2all.iconset")
+        os.makedirs(iconset_dir, exist_ok=True)
 
-    print(f"Generated {len(ICONSET_SPECS)} iconset PNGs in {iconset_dir}")
-    print(f"Generated DMG background ({DMG_WIDTH}x{DMG_HEIGHT}) at {dmg_bg_path}")
+        # Render each unique dimension once and reuse for @1x/@2x duplicates.
+        rendered_cache = {}
+        for filename, size in ICONSET_SPECS:
+            if size not in rendered_cache:
+                rendered_cache[size] = render_icon(size)
+            _write_png(os.path.join(iconset_dir, filename), size, size, rendered_cache[size])
+
+        dmg_bg_path = os.path.join(out_dir, "dmg-background.png")
+        _write_png(dmg_bg_path, DMG_WIDTH, DMG_HEIGHT, render_dmg_background(DMG_WIDTH, DMG_HEIGHT))
+
+        print(f"Generated {len(ICONSET_SPECS)} iconset PNGs in {iconset_dir}")
+        print(f"Generated DMG background ({DMG_WIDTH}x{DMG_HEIGHT}) at {dmg_bg_path}")
     return 0
 
 
