@@ -65,6 +65,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var isQuitting = false
     private var updateInFlight = false
     private var pendingUpdateInfo: ReleaseInfo?
+    private var pendingUpdateBundleURL: URL?
+    private var pendingUpdateTargetURL: URL?
+    private var updateProgressObservation: NSKeyValueObservation?
+    private var updateDownloadTask: URLSessionDownloadTask?
     private var currentHealthLabel = "Engine: Starting…"
     private var zoomLevel: CGFloat = 1.0
 
@@ -614,7 +618,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     @objc private func menuOpenPendingUpdate(_ sender: Any?) {
-        if let info = pendingUpdateInfo {
+        if pendingUpdateBundleURL != nil {
+            installStagedUpdate()
+        } else if let info = pendingUpdateInfo {
             presentUpdateAlert(info)
         } else {
             checkForUpdates(interactive: true)
@@ -681,6 +687,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
         case "checkUpdates":
             checkForUpdates(interactive: true)
+        case "downloadUpdate":
+            startPendingOrCheckAndDownload()
+        case "installUpdate":
+            installStagedUpdate()
         case "restartBackend":
             restartBackend()
         case "openLogs":
@@ -1117,17 +1127,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         dispatchToSPA(action: "update-available", payloadJSON: json)
     }
 
+    private func notifySPAUpdateStatus(
+        stage: String,
+        progress: Int? = nil,
+        message: String,
+        version: String? = nil
+    ) {
+        var payload: [String: Any] = [
+            "stage": stage,
+            "message": message,
+        ]
+        if let progress {
+            payload["progress"] = max(0, min(100, progress))
+        }
+        if let version {
+            payload["version"] = version
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return
+        }
+        dispatchToSPA(action: "update-status", payloadJSON: json)
+    }
+
+    private func startPendingOrCheckAndDownload() {
+        if pendingUpdateBundleURL != nil {
+            installStagedUpdate()
+            return
+        }
+        if let info = pendingUpdateInfo, let asset = info.selectedAsset {
+            downloadAndVerifyUpdate(
+                asset: asset,
+                checksumURL: info.checksumURL,
+                version: info.version
+            )
+            return
+        }
+        guard !updateInFlight else { return }
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(updateRepo)/releases/latest") else {
+            notifySPAUpdateStatus(stage: "error", message: "Konfigurasi repositori pembaruan tidak valid.")
+            return
+        }
+        updateInFlight = true
+        notifySPAUpdateStatus(stage: "checking", progress: 0, message: "Memeriksa rilis terbaru…")
+        var request = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("a2all-macos/\(appVersion) (\(hostArchSlug))", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { return }
+            if let error {
+                DispatchQueue.main.async { self.updateInFlight = false }
+                self.notifySPAUpdateStatus(stage: "error", message: "Gagal memeriksa rilis: \(error.localizedDescription)")
+                return
+            }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                DispatchQueue.main.async { self.updateInFlight = false }
+                self.notifySPAUpdateStatus(stage: "error", message: "Server rilis mengembalikan HTTP \(http.statusCode).")
+                return
+            }
+            guard let data, let release = self.parseLatestRelease(data: data) else {
+                DispatchQueue.main.async { self.updateInFlight = false }
+                self.notifySPAUpdateStatus(stage: "error", message: "Respons rilis tidak valid.")
+                return
+            }
+            guard Self.isNewerVersion(current: self.appVersion, latest: release.version),
+                  let asset = release.selectedAsset
+            else {
+                DispatchQueue.main.async { self.updateInFlight = false }
+                self.notifySPAUpdateStatus(stage: "idle", message: "Sudah menggunakan versi terbaru (v\(self.appVersion)).", version: self.appVersion)
+                return
+            }
+            DispatchQueue.main.async {
+                self.updateInFlight = false
+                self.pendingUpdateInfo = release
+                self.trayUpdateItem?.title = "Update Available: \(release.tagName)"
+                self.trayUpdateItem?.isHidden = false
+                self.notifySPAOfAvailableUpdate(release)
+                self.downloadAndVerifyUpdate(
+                    asset: asset,
+                    checksumURL: release.checksumURL,
+                    version: release.version
+                )
+            }
+        }.resume()
+    }
+
     private func presentUpdateAlert(_ info: ReleaseInfo) {
+        if pendingUpdateBundleURL != nil {
+            presentReadyToInstallAlert(version: info.version)
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "a2all \(info.tagName) is Available"
+        alert.messageText = "a2all \(info.tagName) tersedia"
 
         let excerpt = releaseNotesExcerpt(info.notes)
-        var body = "You are currently running version \(appVersion)."
+        var body = "Versi saat ini: \(appVersion)."
         if let asset = info.selectedAsset {
-            body += " Ready to download \(asset.name)."
+            body += " Aplikasi akan mengunduh \(asset.name) langsung di dalam aplikasi dan siap dipasang otomatis tanpa membuka browser."
         }
         if !excerpt.isEmpty {
             body += "\n\n\(excerpt)"
@@ -1136,21 +1237,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         let hasDownload = info.selectedAsset != nil
         if hasDownload {
-            alert.addButton(withTitle: "Download Update")
+            alert.addButton(withTitle: "Unduh & Pasang")
         }
-        alert.addButton(withTitle: "Open Release Page")
-        alert.addButton(withTitle: "Later")
+        alert.addButton(withTitle: "Nanti")
 
         let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self else { return }
-            if hasDownload {
-                if response == .alertFirstButtonReturn, let asset = info.selectedAsset {
-                    self.downloadAndVerifyUpdate(asset: asset, checksumURL: info.checksumURL, releasePageURL: info.htmlURL)
-                } else if response == .alertSecondButtonReturn {
-                    NSWorkspace.shared.open(info.htmlURL)
-                }
-            } else if response == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(info.htmlURL)
+            if hasDownload, response == .alertFirstButtonReturn, let asset = info.selectedAsset {
+                self.downloadAndVerifyUpdate(
+                    asset: asset,
+                    checksumURL: info.checksumURL,
+                    version: info.version
+                )
             }
         }
 
@@ -1158,6 +1256,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             alert.beginSheetModal(for: window, completionHandler: handleChoice)
         } else {
             handleChoice(alert.runModal())
+        }
+    }
+
+    private func presentReadyToInstallAlert(version: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "a2all v\(version) siap dipasang"
+        alert.informativeText = "Pembaruan selesai diunduh dan diverifikasi SHA-256. Klik \"Pasang & Mulai Ulang\" untuk mengganti aplikasi lama secara otomatis tanpa perlu menghapus manual."
+        alert.addButton(withTitle: "Pasang & Mulai Ulang")
+        alert.addButton(withTitle: "Nanti")
+
+        let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            if response == .alertFirstButtonReturn {
+                self?.installStagedUpdate()
+            }
+        }
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: done)
+        } else {
+            done(alert.runModal())
         }
     }
 
@@ -1169,48 +1289,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         return String(trimmed[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
-    private func downloadAndVerifyUpdate(asset: ReleaseAsset, checksumURL: URL?, releasePageURL: URL) {
+    private func downloadAndVerifyUpdate(asset: ReleaseAsset, checksumURL: URL?, version: String) {
+        guard !updateInFlight else { return }
+        updateInFlight = true
         let fm = FileManager.default
+        if let oldBundle = pendingUpdateBundleURL {
+            try? fm.removeItem(at: oldBundle)
+            pendingUpdateBundleURL = nil
+            pendingUpdateTargetURL = nil
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            self?.trayUpdateItem?.title = "Mengunduh update v\(version)…"
+            self?.trayUpdateItem?.isHidden = false
+        }
+        notifySPAUpdateStatus(
+            stage: "downloading",
+            progress: 0,
+            message: "Mengunduh \(asset.name)… 0%",
+            version: version
+        )
+
+        var lastReportedPercent = -1
         let downloadTask = URLSession.shared.downloadTask(with: asset.downloadURL) { [weak self] tempURL, response, error in
             guard let self else { return }
+            self.updateProgressObservation?.invalidate()
+            self.updateProgressObservation = nil
+            self.updateDownloadTask = nil
+
+            let fail: (String) -> Void = { msg in
+                DispatchQueue.main.async {
+                    self.updateInFlight = false
+                    self.trayUpdateItem?.title = "Update Available: v\(version)"
+                }
+                self.notifySPAUpdateStatus(stage: "error", message: msg, version: version)
+                self.showUpdateError(msg)
+            }
+
             if let error {
-                self.showUpdateError("Failed to download \(asset.name): \(error.localizedDescription)")
+                fail("Gagal mengunduh \(asset.name): \(error.localizedDescription)")
                 return
             }
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                self.showUpdateError("Download failed with HTTP \(http.statusCode).")
+                fail("Unduhan gagal dengan HTTP \(http.statusCode).")
                 return
             }
             guard let tempURL else {
-                self.showUpdateError("Download completed without a temporary file.")
+                fail("Unduhan selesai tanpa berkas sementara.")
                 return
             }
 
-            // Copy out of URLSession's ephemeral location before any async checksum fetch.
-            let stagedURL = fm.temporaryDirectory.appendingPathComponent("a2all-update-\(UUID().uuidString).dmg")
+            let stagedDMG = fm.temporaryDirectory.appendingPathComponent("a2all-update-\(UUID().uuidString).dmg")
             do {
-                if fm.fileExists(atPath: stagedURL.path) {
-                    try fm.removeItem(at: stagedURL)
+                if fm.fileExists(atPath: stagedDMG.path) {
+                    try fm.removeItem(at: stagedDMG)
                 }
-                try fm.moveItem(at: tempURL, to: stagedURL)
+                try fm.moveItem(at: tempURL, to: stagedDMG)
             } catch {
-                self.showUpdateError("Could not stage downloaded update: \(error.localizedDescription)")
+                fail("Tidak dapat menyiapkan berkas unduhan: \(error.localizedDescription)")
                 return
             }
 
-            guard let actualSHA = self.sha256Hex(of: stagedURL) else {
-                try? fm.removeItem(at: stagedURL)
-                self.showUpdateError("Could not compute SHA-256 digest for \(asset.name).")
+            self.notifySPAUpdateStatus(
+                stage: "verifying",
+                progress: 100,
+                message: "Memverifikasi integritas SHA-256…",
+                version: version
+            )
+            guard let actualSHA = self.sha256Hex(of: stagedDMG) else {
+                try? fm.removeItem(at: stagedDMG)
+                fail("Gagal menghitung checksum SHA-256 untuk \(asset.name).")
                 return
             }
 
             let finalize: (Bool, String?) -> Void = { verified, failureReason in
                 if !verified {
-                    try? fm.removeItem(at: stagedURL)
-                    self.showUpdateError(failureReason ?? "SHA-256 verification failed for \(asset.name).")
+                    try? fm.removeItem(at: stagedDMG)
+                    fail(failureReason ?? "Verifikasi SHA-256 gagal untuk \(asset.name).")
                     return
                 }
-                self.saveAndOpenDMG(stagedURL: stagedURL, assetName: asset.name, verifiedSHA: actualSHA, hadChecksum: checksumURL != nil, releasePageURL: releasePageURL)
+                self.stageUpdateFromDMG(dmgURL: stagedDMG, version: version, verifiedSHA: actualSHA)
             }
 
             guard let checksumURL else {
@@ -1222,86 +1380,261 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             req.setValue("a2all-macos/\(self.appVersion)", forHTTPHeaderField: "User-Agent")
             URLSession.shared.dataTask(with: req) { sumData, sumResp, sumErr in
                 if let sumErr {
-                    finalize(false, "Could not fetch SHA256SUMS.txt to verify update: \(sumErr.localizedDescription)")
+                    finalize(false, "Gagal mengunduh SHA256SUMS.txt: \(sumErr.localizedDescription)")
                     return
                 }
                 if let http = sumResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    finalize(false, "SHA256SUMS.txt returned HTTP \(http.statusCode).")
+                    finalize(false, "SHA256SUMS.txt mengembalikan HTTP \(http.statusCode).")
                     return
                 }
                 guard let sumData, let sumText = String(data: sumData, encoding: .utf8),
                       let expected = Self.parseExpectedSHA256(from: sumText, assetName: asset.name)
                 else {
-                    finalize(false, "Could not find a SHA-256 entry for \(asset.name) in SHA256SUMS.txt.")
+                    finalize(false, "Entri SHA-256 untuk \(asset.name) tidak ditemukan di SHA256SUMS.txt.")
                     return
                 }
                 if expected.lowercased() == actualSHA.lowercased() {
                     finalize(true, nil)
                 } else {
-                    finalize(
-                        false,
-                        "SHA-256 mismatch for \(asset.name).\nExpected: \(expected)\nActual: \(actualSHA)"
-                    )
+                    finalize(false, "Checksum SHA-256 tidak cocok untuk \(asset.name).")
                 }
             }.resume()
+        }
+
+        updateDownloadTask = downloadTask
+        updateProgressObservation = downloadTask.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
+            guard let self else { return }
+            let pct = max(0, min(100, Int((prog.fractionCompleted * 100.0).rounded())))
+            if pct == lastReportedPercent { return }
+            lastReportedPercent = pct
+            DispatchQueue.main.async {
+                self.trayUpdateItem?.title = "Mengunduh v\(version)… \(pct)%"
+            }
+            self.notifySPAUpdateStatus(
+                stage: "downloading",
+                progress: pct,
+                message: "Mengunduh \(asset.name)… \(pct)%",
+                version: version
+            )
         }
         downloadTask.resume()
     }
 
-    private func saveAndOpenDMG(
-        stagedURL: URL,
-        assetName: String,
-        verifiedSHA: String,
-        hadChecksum: Bool,
-        releasePageURL: URL
-    ) {
-        let fm = FileManager.default
-        let downloadsDir = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
-        try? fm.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+    private func runCommand(_ executable: String, args: [String]) -> (status: Int32, output: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let out = String(data: data, encoding: .utf8) ?? ""
+        return (proc.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
 
-        var destination = downloadsDir.appendingPathComponent(assetName)
-        if fm.fileExists(atPath: destination.path) {
-            do {
-                try fm.removeItem(at: destination)
-            } catch {
-                let stem = (assetName as NSString).deletingPathExtension
-                let ext = (assetName as NSString).pathExtension
-                let uniqueName = ext.isEmpty ? "\(stem)-\(Int(Date().timeIntervalSince1970))" : "\(stem)-\(Int(Date().timeIntervalSince1970)).\(ext)"
-                destination = downloadsDir.appendingPathComponent(uniqueName)
+    private func resolveInstallTargetURL() -> URL {
+        let fm = FileManager.default
+        let currentURL = Bundle.main.bundleURL
+        let currentPath = currentURL.path
+        if currentPath.hasSuffix(".app"), !currentPath.hasPrefix("/Volumes/") {
+            let parent = currentURL.deletingLastPathComponent()
+            if fm.isWritableFile(atPath: parent.path) {
+                return currentURL
             }
         }
+        let systemApps = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        if fm.isWritableFile(atPath: systemApps.path) {
+            return systemApps.appendingPathComponent("a2all.app", isDirectory: true)
+        }
+        let userApps = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+        try? fm.createDirectory(at: userApps, withIntermediateDirectories: true)
+        return userApps.appendingPathComponent("a2all.app", isDirectory: true)
+    }
 
-        do {
-            try fm.moveItem(at: stagedURL, to: destination)
-        } catch {
-            try? fm.removeItem(at: stagedURL)
-            showUpdateError("Could not save update to Downloads: \(error.localizedDescription)")
+    private func stageUpdateFromDMG(dmgURL: URL, version: String, verifiedSHA: String) {
+        let fm = FileManager.default
+        notifySPAUpdateStatus(
+            stage: "staging",
+            progress: 100,
+            message: "Menyiapkan paket aplikasi v\(version)…",
+            version: version
+        )
+
+        let mountURL = fm.temporaryDirectory.appendingPathComponent("a2all-mount-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: mountURL, withIntermediateDirectories: true)
+
+        let fail: (String) -> Void = { msg in
+            _ = self.runCommand("/usr/bin/hdiutil", args: ["detach", mountURL.path, "-force", "-quiet"])
+            try? fm.removeItem(at: mountURL)
+            try? fm.removeItem(at: dmgURL)
+            DispatchQueue.main.async {
+                self.updateInFlight = false
+                self.trayUpdateItem?.title = "Update Available: v\(version)"
+            }
+            self.notifySPAUpdateStatus(stage: "error", message: msg, version: version)
+            self.showUpdateError(msg)
+        }
+
+        let attachRes = runCommand(
+            "/usr/bin/hdiutil",
+            args: ["attach", "-nobrowse", "-readonly", "-noverify", "-mountpoint", mountURL.path, dmgURL.path]
+        )
+        guard attachRes.status == 0 else {
+            fail("Gagal membuka paket update (.dmg): \(attachRes.output)")
             return
         }
 
+        defer {
+            let detachRes = runCommand("/usr/bin/hdiutil", args: ["detach", mountURL.path, "-quiet"])
+            if detachRes.status != 0 {
+                _ = runCommand("/usr/bin/hdiutil", args: ["detach", mountURL.path, "-force", "-quiet"])
+            }
+            try? fm.removeItem(at: mountURL)
+            try? fm.removeItem(at: dmgURL)
+        }
+
+        let mountedApp = mountURL.appendingPathComponent("a2all.app", isDirectory: true)
+        let mountedBin = mountedApp.appendingPathComponent("Contents/MacOS/a2all")
+        guard fm.fileExists(atPath: mountedBin.path) else {
+            fail("Paket update tidak berisi a2all.app yang valid.")
+            return
+        }
+
+        let targetURL = resolveInstallTargetURL()
+        let parentDir = targetURL.deletingLastPathComponent()
+        let stagedAppURL: URL
+        if fm.isWritableFile(atPath: parentDir.path) {
+            stagedAppURL = parentDir.appendingPathComponent(".a2all-update-\(UUID().uuidString).app", isDirectory: true)
+        } else {
+            stagedAppURL = fm.temporaryDirectory.appendingPathComponent("a2all-staged-\(UUID().uuidString).app", isDirectory: true)
+        }
+
+        try? fm.removeItem(at: stagedAppURL)
+        let copyRes = runCommand("/usr/bin/ditto", args: [mountedApp.path, stagedAppURL.path])
+        guard copyRes.status == 0 else {
+            try? fm.removeItem(at: stagedAppURL)
+            fail("Gagal menyalin versi baru: \(copyRes.output)")
+            return
+        }
+
+        _ = runCommand("/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", stagedAppURL.path])
+
         DispatchQueue.main.async { [weak self] in
-            NSWorkspace.shared.activateFileViewerSelecting([destination])
-            NSWorkspace.shared.open(destination)
-            let alert = NSAlert()
-            alert.alertStyle = .informational
-            alert.messageText = "Update Downloaded"
-            let verifyNote = hadChecksum
-                ? "SHA-256 verified (\(verifiedSHA.prefix(12))…)."
-                : "No SHA256SUMS.txt asset was attached to this release."
-            alert.informativeText = "\(destination.lastPathComponent) was saved to Downloads and opened.\n\(verifyNote)\n\nDrag a2all into Applications to finish updating."
-            alert.addButton(withTitle: "OK")
-            alert.addButton(withTitle: "Open Release Page")
-            let done: (NSApplication.ModalResponse) -> Void = { response in
-                if response == .alertSecondButtonReturn {
-                    NSWorkspace.shared.open(releasePageURL)
-                }
-            }
-            if let window = self?.window {
-                alert.beginSheetModal(for: window, completionHandler: done)
-            } else {
-                done(alert.runModal())
-            }
+            guard let self else { return }
+            self.updateInFlight = false
+            self.pendingUpdateBundleURL = stagedAppURL
+            self.pendingUpdateTargetURL = targetURL
+            self.trayUpdateItem?.title = "Pasang & Mulai Ulang (v\(version))"
+            self.trayUpdateItem?.isHidden = false
+            self.notifySPAUpdateStatus(
+                stage: "ready",
+                progress: 100,
+                message: "v\(version) terverifikasi SHA-256 (\(verifiedSHA.prefix(10))…) dan siap dipasang.",
+                version: version
+            )
+            self.presentReadyToInstallAlert(version: version)
+        }
+    }
+
+    private static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func installStagedUpdate() {
+        guard let stagedURL = pendingUpdateBundleURL,
+              let targetURL = pendingUpdateTargetURL
+        else {
+            startPendingOrCheckAndDownload()
+            return
+        }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: stagedURL.path) else {
+            pendingUpdateBundleURL = nil
+            pendingUpdateTargetURL = nil
+            notifySPAUpdateStatus(stage: "error", message: "Berkas pembaruan tidak ditemukan. Silakan unduh ulang.")
+            return
+        }
+
+        let version = pendingUpdateInfo?.version ?? ""
+        notifySPAUpdateStatus(
+            stage: "installing",
+            progress: 100,
+            message: "Memasang dan memulai ulang a2all…",
+            version: version
+        )
+
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let backupURL = targetURL.deletingLastPathComponent()
+            .appendingPathComponent(".a2all-backup-\(pid).app", isDirectory: true)
+        let scriptURL = fm.temporaryDirectory.appendingPathComponent("a2all-apply-update-\(pid).sh")
+
+        let qStaged = Self.shellSingleQuote(stagedURL.path)
+        let qTarget = Self.shellSingleQuote(targetURL.path)
+        let qBackup = Self.shellSingleQuote(backupURL.path)
+        let qScript = Self.shellSingleQuote(scriptURL.path)
+
+        let script = [
+            "#!/bin/sh",
+            "OLD_PID=\(pid)",
+            "STAGED=\(qStaged)",
+            "TARGET=\(qTarget)",
+            "BACKUP=\(qBackup)",
+            "SCRIPT=\(qScript)",
+            "i=0",
+            "while kill -0 \"$OLD_PID\" 2>/dev/null; do",
+            "  i=$((i + 1))",
+            "  if [ \"$i\" -ge 100 ]; then break; fi",
+            "  sleep 0.2",
+            "done",
+            "if [ -e \"$BACKUP\" ]; then rm -rf \"$BACKUP\"; fi",
+            "if [ -e \"$TARGET\" ]; then mv \"$TARGET\" \"$BACKUP\" || exit 1; fi",
+            "if mv \"$STAGED\" \"$TARGET\"; then",
+            "  rm -rf \"$BACKUP\"",
+            "else",
+            "  if [ -e \"$BACKUP\" ]; then mv \"$BACKUP\" \"$TARGET\"; fi",
+            "  exit 1",
+            "fi",
+            "/usr/bin/xattr -dr com.apple.quarantine \"$TARGET\" 2>/dev/null || true",
+            "/usr/bin/open -n \"$TARGET\"",
+            "rm -f \"$SCRIPT\"",
+            "",
+        ].joined(separator: "\n")
+
+        do {
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        } catch {
+            notifySPAUpdateStatus(stage: "error", message: "Gagal menyiapkan skrip instalasi: \(error.localizedDescription)")
+            showUpdateError("Gagal menyiapkan skrip instalasi: \(error.localizedDescription)")
+            return
+        }
+
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launcher.arguments = [scriptURL.path]
+        launcher.standardOutput = FileHandle.nullDevice
+        launcher.standardError = FileHandle.nullDevice
+        launcher.standardInput = FileHandle.nullDevice
+
+        do {
+            try launcher.run()
+        } catch {
+            notifySPAUpdateStatus(stage: "error", message: "Gagal menjalankan pemasang otomatis: \(error.localizedDescription)")
+            showUpdateError("Gagal menjalankan pemasang otomatis: \(error.localizedDescription)")
+            return
+        }
+
+        isQuitting = true
+        healthTimer?.invalidate()
+        terminateChildProcesses(waitTimeout: 3.0)
+        DispatchQueue.main.async {
+            NSApp.terminate(nil)
         }
     }
 

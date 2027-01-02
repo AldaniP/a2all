@@ -1404,6 +1404,20 @@
         background: var(--status-running-bg);
         color: var(--fg-primary);
       }
+      .update-progress {
+        inline-size: 100%;
+        block-size: 6px;
+        border-radius: 999px;
+        background: var(--bg-surface);
+        overflow: hidden;
+        margin-top: 6px;
+      }
+      .update-progress-bar {
+        block-size: 100%;
+        inline-size: 0%;
+        background: linear-gradient(90deg, var(--accent-primary), var(--status-success));
+        transition: inline-size 160ms ease;
+      }
       .checkbox-row {
         display: inline-flex;
         align-items: center;
@@ -1535,7 +1549,7 @@
     <div id="updateBanner" class="banner banner-info hidden">
       <span id="updateBannerText">Pembaruan tersedia.</span>
       <div class="inline-row">
-        <a id="updateBannerLink" href="https://github.com/AldaniP/a2all/releases" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">Unduh</a>
+        <button type="button" id="updateBannerActionBtn" class="btn btn-sm btn-primary">Unduh &amp; Pasang</button>
         <button type="button" id="updateDismissBtn" class="btn btn-sm">Tutup</button>
       </div>
     </div>
@@ -1772,14 +1786,17 @@
                 <div id="healthGrid" class="health-grid"></div>
                 <div id="usageGrid" class="usage-grid"></div>
                 <div id="updateStatusBox" class="provider-item">
-                  <div class="provider-item-info">
+                  <div class="provider-item-info" style="flex:1;">
                     <span class="provider-item-name">
                       <img src="/assets/icon-shield.svg" alt="" style="inline-size:15px;block-size:15px;" aria-hidden="true">
                       <span>Pembaruan aplikasi</span>
                     </span>
-                    <span id="updateStatusText" class="provider-item-sub">Tekan "Cek pembaruan" untuk memeriksa rilis GitHub terbaru.</span>
+                    <span id="updateStatusText" class="provider-item-sub">Tekan "Cek pembaruan" untuk memeriksa versi terbaru.</span>
+                    <div id="updateProgressWrap" class="update-progress hidden" aria-hidden="true">
+                      <div id="updateProgressBar" class="update-progress-bar"></div>
+                    </div>
                   </div>
-                  <a id="updateReleaseLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm hidden">Buka rilis</a>
+                  <button type="button" id="updateActionBtn" class="btn btn-sm btn-primary hidden">Unduh &amp; Pasang</button>
                 </div>
               </article>
               <!-- Card 3: Agen & Driver -->
@@ -2027,6 +2044,7 @@
         paletteIndex: 0,
         chatScrolledUp: false,
         updateInfo: null,
+        updateStage: 'idle',
       };
 
       const el = (id) => document.getElementById(id);
@@ -2591,11 +2609,120 @@
         await Promise.all([pollHealth(true), loadProviders(), loadHarnesses(), loadUsage()]);
       }
 
+      function hasNativeHost() {
+        return Boolean(window.webkit?.messageHandlers?.a2allNative?.postMessage);
+      }
+
+      function postNative(payload) {
+        if (!hasNativeHost()) return false;
+        try {
+          window.webkit.messageHandlers.a2allNative.postMessage(payload);
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function pickDirectAssetUrl(info) {
+        const assets = Array.isArray(info?.assets) ? info.assets : [];
+        const isMac = /mac/i.test(navigator.platform || navigator.userAgent || '');
+        const preferred = isMac
+          ? ['a2all-macos-universal.dmg', 'a2all-macos-arm64.dmg', 'a2all-macos-x86_64.dmg']
+          : ['a2all-linux-x86_64.tar.gz'];
+        for (const name of preferred) {
+          const found = assets.find((a) => a.name === name && safeLinkUrl(a.browser_download_url));
+          if (found) return safeLinkUrl(found.browser_download_url);
+        }
+        return safeLinkUrl(info?.download_url);
+      }
+
+      function triggerDirectDownload(url) {
+        if (!url) return false;
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = '';
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return true;
+      }
+
+      function applyUpdateUI(stage, message, progress) {
+        state.updateStage = stage || 'idle';
+        const banner = el('updateBanner');
+        const bannerText = el('updateBannerText');
+        const bannerBtn = el('updateBannerActionBtn');
+        const statusText = el('updateStatusText');
+        const actionBtn = el('updateActionBtn');
+        const progWrap = el('updateProgressWrap');
+        const progBar = el('updateProgressBar');
+
+        if (message && statusText) statusText.textContent = message;
+        if (message && bannerText && stage !== 'idle') bannerText.textContent = message;
+
+        const busy = stage === 'checking' || stage === 'downloading' || stage === 'verifying' || stage === 'staging' || stage === 'installing';
+        const showProg = stage === 'downloading' || stage === 'verifying' || stage === 'staging' || stage === 'installing';
+        if (progWrap && progBar) {
+          progWrap.classList.toggle('hidden', !showProg);
+          const pct = Math.max(0, Math.min(100, Number(progress ?? (stage === 'downloading' ? 0 : 100))));
+          progBar.style.inlineSize = `${pct}%`;
+        }
+
+        const label = stage === 'ready'
+          ? 'Pasang & Mulai Ulang'
+          : stage === 'downloading'
+            ? `Mengunduh… ${Math.max(0, Math.min(100, Number(progress ?? 0)))}%`
+            : stage === 'verifying'
+              ? 'Memverifikasi…'
+              : stage === 'staging'
+                ? 'Menyiapkan…'
+                : stage === 'installing'
+                  ? 'Memasang…'
+                  : stage === 'error'
+                    ? 'Coba lagi'
+                    : 'Unduh & Pasang';
+
+        if (actionBtn) {
+          actionBtn.textContent = label;
+          actionBtn.disabled = busy;
+          actionBtn.classList.toggle('hidden', stage === 'idle');
+        }
+        if (bannerBtn) {
+          bannerBtn.textContent = label;
+          bannerBtn.disabled = busy;
+        }
+        if (banner && (stage === 'available' || showProg || stage === 'ready' || stage === 'error')) {
+          banner.classList.remove('hidden');
+        }
+      }
+
+      function handleUpdateAction() {
+        if (hasNativeHost()) {
+          if (state.updateStage === 'ready') {
+            applyUpdateUI('installing', 'Memasang dan memulai ulang a2all…', 100);
+            postNative({ type: 'installUpdate' });
+          } else {
+            applyUpdateUI('checking', 'Menyiapkan unduhan pembaruan di dalam aplikasi…', 0);
+            postNative({ type: 'downloadUpdate' });
+          }
+          return;
+        }
+        const directUrl = pickDirectAssetUrl(state.updateInfo);
+        if (directUrl) {
+          triggerDirectDownload(directUrl);
+          toast('Mengunduh paket pembaruan langsung…');
+        } else {
+          toast('Paket unduhan tidak ditemukan untuk perangkat ini.');
+        }
+      }
+
       async function checkUpdates() {
         const text = el('updateStatusText');
-        const link = el('updateReleaseLink');
+        const btn = el('updateActionBtn');
         text.textContent = 'Memeriksa rilis terbaru…';
-        link.classList.add('hidden');
+        btn?.classList.add('hidden');
+        el('updateProgressWrap')?.classList.add('hidden');
         try {
           const info = await api('/updates/check');
           state.updateInfo = info;
@@ -2604,11 +2731,13 @@
             return;
           }
           if (info.update_available) {
-            text.textContent = `Versi baru tersedia: v${info.latest_version} (saat ini v${info.current_version}).`;
-            const safe = safeLinkUrl(info.release_url);
-            if (safe) { link.href = safe; link.classList.remove('hidden'); }
-            showUpdateBanner(info);
+            const ver = info.latest_version || '';
+            const msg = hasNativeHost()
+              ? `Versi baru v${ver} tersedia (saat ini v${info.current_version}). Siap diunduh & dipasang otomatis di dalam aplikasi.`
+              : `Versi baru v${ver} tersedia (saat ini v${info.current_version}). Klik Unduh untuk mengambil paket terbaru.`;
+            applyUpdateUI('available', msg, 0);
           } else {
+            state.updateStage = 'idle';
             text.textContent = `Sudah versi terbaru (v${info.current_version}).`;
           }
         } catch (err) {
@@ -2617,12 +2746,12 @@
       }
 
       function showUpdateBanner(info) {
-        const banner = el('updateBanner');
-        if (!banner || !info) return;
-        el('updateBannerText').textContent = `Versi baru v${info.latest_version || ''} tersedia.`;
-        const safe = safeLinkUrl(info.release_url);
-        if (safe) el('updateBannerLink').href = safe;
-        banner.classList.remove('hidden');
+        if (!info) return;
+        const ver = info.latest_version || info.version || '';
+        const msg = hasNativeHost()
+          ? `Versi baru v${ver} tersedia — unduh & pasang langsung tanpa membuka browser.`
+          : `Versi baru v${ver} tersedia.`;
+        applyUpdateUI('available', msg, 0);
       }
 
       // =========================================================================
@@ -3355,6 +3484,8 @@
           } else if (act === 'update-available' && payload) {
             state.updateInfo = { ...payload, update_available: true };
             showUpdateBanner(state.updateInfo);
+          } else if (act === 'update-status' && payload) {
+            applyUpdateUI(payload.stage, payload.message, payload.progress);
           }
         },
       };
@@ -3518,6 +3649,8 @@
         el('settingsRefreshBtn')?.addEventListener('click', loadSettingsView);
         el('diagReconnectBtn')?.addEventListener('click', reconnectBackend);
         el('checkUpdateBtn')?.addEventListener('click', checkUpdates);
+        el('updateBannerActionBtn')?.addEventListener('click', handleUpdateAction);
+        el('updateActionBtn')?.addEventListener('click', handleUpdateAction);
 
         el('loadModelsBtn')?.addEventListener('click', async () => {
           const id = el('pfId').value.trim();
