@@ -95,17 +95,17 @@ Copy `.env.example` to `.env` and set provider values when launching the engine,
 
 Provider keys entered in the UI are stored locally in `~/.a2all/provider.json`. They are never bundled into DMGs or committed to Git.
 
-## macOS DMG Releases
+## Releases
 
-Prebuilt DMG images are produced by GitHub Actions for **Apple Silicon**, **Intel**, and **Universal**:
+Each GitHub Release publishes only the essential assets:
 
-- `a2all-macos-arm64.dmg` (Apple Silicon)
-- `a2all-macos-x86_64.dmg` (Intel)
-- `a2all-macos-universal.dmg` (Universal `arm64` + `x86_64`)
+- `a2all-macos-universal.dmg` (macOS Universal — Apple Silicon & Intel)
+- `a2all-linux-x86_64.tar.gz` (Linux `x86_64` binaries: `a2all-engine`, `a2all-gui`, `a2all-cli`)
+- `SHA256SUMS.txt` (SHA-256 checksums for verifying downloads)
 
 1. Open the [Releases](https://github.com/AldaniP/a2all/releases) page (or Actions workflow artifacts).
-2. Download the DMG for your Mac (optionally verify with `SHA256SUMS.txt` or `*.dmg.sha256`).
-3. Open the DMG and drag **a2all** into **Applications**.
+2. Download the file for your platform (optionally verify against `SHA256SUMS.txt`).
+3. On macOS, open the DMG and drag **a2all** into **Applications**.
 4. Launch **a2all** and configure your provider under **Settings**.
 
 To build locally:
@@ -116,7 +116,7 @@ RUST_TARGET=aarch64-apple-darwin ./scripts/build_macos.sh   # Apple Silicon DMG
 RUST_TARGET=x86_64-apple-darwin ./scripts/build_macos.sh    # Intel DMG
 ```
 
-See [docs/RELEASE.md](docs/RELEASE.md) for Developer ID signing, notarization secrets, auto-update manifest formats (`latest.json` / `SHA256SUMS.txt`), Gatekeeper notes, and troubleshooting.
+See [docs/RELEASE.md](docs/RELEASE.md) for auto-release versioning, Developer ID signing, notarization secrets, `SHA256SUMS.txt` format, Gatekeeper notes, and troubleshooting.
 
 ## Security
 

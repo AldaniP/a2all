@@ -28,24 +28,8 @@ permissions:
 
 jobs:
   build-dmg:
-    name: Build macOS ${{ matrix.arch }} DMG
+    name: Build macOS universal DMG
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-            swift_target: arm64-apple-macosx13.0
-            rust_targets: aarch64-apple-darwin
-          - arch: x86_64
-            rust_target: x86_64-apple-darwin
-            swift_target: x86_64-apple-macosx13.0
-            rust_targets: x86_64-apple-darwin
-          - arch: universal
-            rust_target: universal2-apple-darwin
-            swift_target: universal
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,7 +55,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_targets }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Prepare optional Apple signing & notarization
@@ -105,11 +89,11 @@ jobs:
             echo "APPLE_NOTARY_KEY_PATH=${NOTARY_KEY_PATH}" >> "$GITHUB_ENV"
             echo "==> Prepared App Store Connect notarization key"
           fi
-      - name: Build DMG (${{ matrix.arch }})
+      - name: Build universal DMG
         env:
-          RUST_TARGET: ${{ matrix.rust_target }}
-          SWIFT_TARGET: ${{ matrix.swift_target }}
-          DMG_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: universal2-apple-darwin
+          SWIFT_TARGET: universal
+          DMG_ARCH: universal
           APP_VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ github.run_number }}
           UPDATE_REPO: ${{ github.repository }}
@@ -129,13 +113,11 @@ jobs:
             security delete-keychain "$A2ALL_KEYCHAIN_PATH" || true
           fi
           rm -f "${A2ALL_CERT_PATH:-}" "${APPLE_NOTARY_KEY_PATH:-}"
-      - name: Upload release DMG (${{ matrix.arch }})
+      - name: Upload release DMG (universal)
         uses: actions/upload-artifact@v4
         with:
-          name: a2all-macos-${{ matrix.arch }}
-          path: |
-            dist/a2all-macos-${{ matrix.arch }}.dmg
-            dist/a2all-macos-${{ matrix.arch }}.dmg.sha256
+          name: a2all-macos-universal
+          path: dist/a2all-macos-universal.dmg
 
   build-linux:
     name: Build Linux x86_64 binaries
@@ -150,18 +132,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Build release binaries
         run: cargo build --release -p a2all-engine -p a2all-gui --bins
-      - name: Package tarball and SHA-256 checksum
+      - name: Package tarball
         run: |
           mkdir -p dist
           tar -C target/release -czf dist/a2all-linux-x86_64.tar.gz a2all-engine a2all-gui a2all-cli
-          (cd dist && sha256sum a2all-linux-x86_64.tar.gz > a2all-linux-x86_64.tar.gz.sha256)
       - name: Upload Linux release tarball
         uses: actions/upload-artifact@v4
         with:
           name: a2all-linux-x86_64
-          path: |
-            dist/a2all-linux-x86_64.tar.gz
-            dist/a2all-linux-x86_64.tar.gz.sha256
+          path: dist/a2all-linux-x86_64.tar.gz
 
   publish:
     name: Publish GitHub release
@@ -170,13 +149,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: a2all-macos-*
-          merge-multiple: true
+          name: a2all-macos-universal
           path: dist
       - uses: actions/download-artifact@v4
         with:
-          pattern: a2all-linux-*
-          merge-multiple: true
+          name: a2all-linux-x86_64
           path: dist
       - name: Resolve release metadata
         id: meta
@@ -195,83 +172,41 @@ jobs:
             TAG="dev-${GITHUB_RUN_NUMBER}"
             SHOULD_PUBLISH="false"
           fi
-          VERSION="${TAG#v}"
-          VERSION="${VERSION#V}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
-      - name: Generate SHA256SUMS.txt and latest.json
-        env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          REPO: ${{ github.repository }}
+      - name: Generate SHA256SUMS.txt
         run: |
           python3 - <<'PY'
-          import datetime
           import hashlib
-          import json
           import os
 
           dist_dir = "dist"
-          tag = os.environ["RELEASE_TAG"]
-          version = os.environ["RELEASE_VERSION"]
-          repo = os.environ["REPO"]
-          release_url = f"https://github.com/{repo}/releases/tag/{tag}"
-
-          checksum_lines = []
-          assets = {}
           expected_assets = [
-              ("arm64", "a2all-macos-arm64.dmg"),
-              ("x86_64", "a2all-macos-x86_64.dmg"),
-              ("universal", "a2all-macos-universal.dmg"),
-              ("linux_x86_64", "a2all-linux-x86_64.tar.gz"),
+              "a2all-macos-universal.dmg",
+              "a2all-linux-x86_64.tar.gz",
           ]
-          for key, filename in expected_assets:
+          checksum_lines = []
+          for filename in expected_assets:
               asset_path = os.path.join(dist_dir, filename)
-              sha_path = asset_path + ".sha256"
               if not os.path.isfile(asset_path):
                   raise SystemExit(f"missing expected release asset: {asset_path}")
-              if os.path.isfile(sha_path):
-                  sha = open(sha_path, "r", encoding="utf-8").read().strip().split()[0]
-              else:
-                  h = hashlib.sha256()
-                  with open(asset_path, "rb") as f:
-                      for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                          h.update(chunk)
-                  sha = h.hexdigest()
-              size_bytes = os.path.getsize(asset_path)
-              checksum_lines.append(f"{sha}  {filename}")
-              assets[key] = {
-                  "filename": filename,
-                  "size_bytes": size_bytes,
-                  "sha256": sha,
-                  "download_url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
-              }
+              h = hashlib.sha256()
+              with open(asset_path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              checksum_lines.append(f"{h.hexdigest()}  {filename}")
 
           with open(os.path.join(dist_dir, "SHA256SUMS.txt"), "w", encoding="utf-8") as f:
               f.write("\n".join(checksum_lines) + "\n")
 
-          manifest = {
-              "version": version,
-              "tag": tag,
-              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "release_url": release_url,
-              "assets": assets,
-          }
-          with open(os.path.join(dist_dir, "latest.json"), "w", encoding="utf-8") as f:
-              json.dump(manifest, f, indent=2)
-              f.write("\n")
-
-          print("Generated SHA256SUMS.txt and latest.json:")
+          print("Generated SHA256SUMS.txt:")
           print("\n".join(checksum_lines))
           PY
-      - name: Upload checksums and manifest artifact
+      - name: Upload checksums artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-manifests
-          path: |
-            dist/SHA256SUMS.txt
-            dist/latest.json
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
       - name: Publish GitHub Release
         if: steps.meta.outputs.should_publish == 'true'
         uses: softprops/action-gh-release@v2
@@ -281,15 +216,8 @@ jobs:
           name: a2all ${{ steps.meta.outputs.tag }}
           make_latest: "true"
           files: |
-            dist/a2all-macos-arm64.dmg
-            dist/a2all-macos-arm64.dmg.sha256
-            dist/a2all-macos-x86_64.dmg
-            dist/a2all-macos-x86_64.dmg.sha256
             dist/a2all-macos-universal.dmg
-            dist/a2all-macos-universal.dmg.sha256
             dist/a2all-linux-x86_64.tar.gz
-            dist/a2all-linux-x86_64.tar.gz.sha256
             dist/SHA256SUMS.txt
-            dist/latest.json
           generate_release_notes: true
           draft: false

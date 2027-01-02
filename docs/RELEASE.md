@@ -1,26 +1,23 @@
 # macOS Release & Packaging Guide
 
-This document covers building, signing, notarizing, distributing, and auto-updating **a2all** macOS DMG releases (`arm64`, `x86_64`, and `universal`).
+This document covers building, signing, notarizing, distributing, and auto-updating **a2all** releases.
 
 ## Download & Install
 
-Every tagged release publishes three DMG images plus verification metadata:
+Every release publishes only the three essential files:
 
-| Artifact | Architecture | Recommended For |
+| Artifact | Platform | Recommended For |
 | --- | --- | --- |
-| `a2all-macos-arm64.dmg` | Apple Silicon (`arm64`) | M1, M2, M3, M4 Macs (smallest download) |
-| `a2all-macos-x86_64.dmg` | Intel (`x86_64`) | Intel-based Macs |
-| `a2all-macos-universal.dmg` | Universal (`arm64` + `x86_64`) | Mixed fleets or uncertain Mac architecture |
-| `SHA256SUMS.txt` | Text checksum list | Verifying downloaded DMGs |
-| `latest.json` | JSON update manifest | Automated version/asset discovery |
-| `*.dmg.sha256` | Per-artifact checksum sidecar | Single-file verification |
+| `a2all-macos-universal.dmg` | macOS Universal (`arm64` + `x86_64`) | Both Apple Silicon (M1–M4) and Intel Macs |
+| `a2all-linux-x86_64.tar.gz` | Linux (`x86_64`) | Linux binaries (`a2all-engine`, `a2all-gui`, `a2all-cli`) |
+| `SHA256SUMS.txt` | Text checksum list | Verifying downloaded release files |
 
 ### Installation Steps
 
-1. Download the DMG matching your Mac from the [GitHub Releases](https://github.com/AldaniP/a2all/releases) page.
+1. Download the archive or DMG for your platform from the [GitHub Releases](https://github.com/AldaniP/a2all/releases) page.
 2. (Optional) Verify its SHA-256 checksum:
    ```bash
-   shasum -a 256 -c a2all-macos-universal.dmg.sha256
+   grep a2all-macos-universal.dmg SHA256SUMS.txt | shasum -a 256 -c -
    ```
 3. Double-click the DMG and drag **a2all** into **Applications**.
 4. Launch **a2all** from Applications or Spotlight.
@@ -90,14 +87,21 @@ RUST_TARGET=x86_64-apple-darwin ./scripts/build_macos.sh
 
 ## Triggering a GitHub Release
 
-Push a `v*` tag to run `.github/workflows/release-dmg.yml`:
+Pushing to `main` automatically runs CI (`.github/workflows/ci.yml`), computes the next SemVer version (`scripts/next_release_version.py`), and invokes `.github/workflows/release-dmg.yml` once all checks pass:
+
+- `<type>!:` / `BREAKING CHANGE:` → **major** bump
+- `feat:` / `feat(scope):` → **minor** bump
+- All other commits → **patch** bump
+- Include `[skip release]` in the `HEAD` commit message to skip auto-releasing.
+
+You can also push a `v*` tag manually to run `.github/workflows/release-dmg.yml`:
 
 ```bash
 git tag v1.1.0
 git push origin v1.1.0
 ```
 
-You can also trigger the workflow manually via **Actions → Release macOS DMG → Run workflow**. Supplying the optional `release_tag` input publishes the assets to that tag; leaving it empty builds and uploads the DMGs, `SHA256SUMS.txt`, and `latest.json` as workflow artifacts without creating a GitHub Release.
+Manual runs are also available via **Actions → Release macOS DMG → Run workflow**. Supplying the optional `release_tag` input publishes the three release assets to that tag; leaving it empty uploads them as workflow artifacts without creating a GitHub Release.
 
 ## Developer ID Signing & Notarization Secrets
 
@@ -119,44 +123,20 @@ When these secrets are omitted, the workflow logs a warning, builds ad-hoc signe
 
 For local notarization, export `APPLE_SIGNING_IDENTITY` along with either (`APPLE_NOTARY_KEY_PATH`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER`) or (`APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID`), and optionally set `REQUIRE_NOTARIZATION=1`.
 
-## Auto-Update Behavior & Manifests
+## Auto-Update Behavior & Checksums
 
 The native macOS shell checks `https://api.github.com/repos/<A2ALLUpdateRepo>/releases/latest` (default `AldaniP/a2all`):
 
 - **Automatic check on launch**: Runs silently ~3 seconds after startup when `UserDefaults` key `a2all.autoUpdateCheck` is `true` (default). If a newer SemVer release is found, a tray menu item (`Update Available: <tag>`) appears and `window.a2allHost?.dispatch('update-available', ...)` is emitted to the SPA without popping a blocking dialog.
 - **Manual check**: Trigger via **a2all → Check for Updates…**, **Help → Check for Updates…**, the status bar tray, or Settings.
-- **Asset selection**:
-  - Apple Silicon (`arm64`) prefers `a2all-macos-arm64.dmg`, falling back to `a2all-macos-universal.dmg`.
-  - Intel (`x86_64`) prefers `a2all-macos-x86_64.dmg`, falling back to `a2all-macos-universal.dmg`.
+- **Asset selection**: Both Apple Silicon (`arm64`) and Intel (`x86_64`) download `a2all-macos-universal.dmg`.
 - **Integrity verification**: When downloading an update, the app streams the DMG through `CryptoKit.SHA256` and compares the digest against `SHA256SUMS.txt` on the release before saving it to `~/Downloads` and opening it. Mismatched downloads are deleted immediately.
 
 ### `SHA256SUMS.txt` Format
 
 ```text
-<64-char-lowercase-hex>  a2all-macos-arm64.dmg
-<64-char-lowercase-hex>  a2all-macos-x86_64.dmg
 <64-char-lowercase-hex>  a2all-macos-universal.dmg
-```
-
-### `latest.json` Format
-
-```json
-{
-  "version": "1.1.0",
-  "tag": "v1.1.0",
-  "published_at": "2026-12-30T16:00:00Z",
-  "release_url": "https://github.com/AldaniP/a2all/releases/tag/v1.1.0",
-  "assets": {
-    "arm64": {
-      "filename": "a2all-macos-arm64.dmg",
-      "size_bytes": 12345678,
-      "sha256": "<hex>",
-      "download_url": "https://github.com/AldaniP/a2all/releases/download/v1.1.0/a2all-macos-arm64.dmg"
-    },
-    "x86_64": { "...": "..." },
-    "universal": { "...": "..." }
-  }
-}
+<64-char-lowercase-hex>  a2all-linux-x86_64.tar.gz
 ```
 
 ## Troubleshooting
