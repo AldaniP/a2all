@@ -1027,7 +1027,14 @@ impl DocStore {
         error: Option<&str>,
     ) -> Result<i64> {
         tracing::debug!(
-            ?session_id, harness_id, ?model, input_tokens, output_tokens, total_tokens, ?latency_ms, success,
+            ?session_id,
+            harness_id,
+            ?model,
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            ?latency_ms,
+            success,
             "usage recorded"
         );
         let conn = self.conn.lock().unwrap();
@@ -1949,7 +1956,10 @@ mod tests {
 
         let cancelled = store.cancel_pending_approvals_for_turn("turn-2").unwrap();
         assert_eq!(cancelled, 1);
-        assert!(store.list_policy_audit(Some(sid), true, 10).unwrap().is_empty());
+        assert!(store
+            .list_policy_audit(Some(sid), true, 10)
+            .unwrap()
+            .is_empty());
         store
             .append_policy_audit(&NewPolicyAuditEntry {
                 approval_id: None,
@@ -1971,7 +1981,10 @@ mod tests {
         assert_eq!(approvals_all.len(), 2);
         let all = store.list_policy_audit(Some(sid), false, 10).unwrap();
         assert_eq!(all.len(), 3);
-        assert_eq!(approvals_all[0].approval_status.as_deref(), Some("cancelled"));
+        assert_eq!(
+            approvals_all[0].approval_status.as_deref(),
+            Some("cancelled")
+        );
     }
 
     #[test]
@@ -2027,10 +2040,7 @@ mod tests {
             status_for("turn-a", ActivityKind::Progress),
             Some("completed")
         );
-        assert_eq!(
-            status_for("turn-a", ActivityKind::Usage),
-            Some("completed")
-        );
+        assert_eq!(status_for("turn-a", ActivityKind::Usage), Some("completed"));
         assert_eq!(
             status_for("turn-b", ActivityKind::Progress),
             Some("running")

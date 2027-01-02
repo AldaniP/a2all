@@ -251,7 +251,12 @@ async fn check_caps(h: &dyn Harness, steer: bool) {
     let mut names: Vec<_> = caps.iter().map(|c| c.name.clone()).collect();
     names.sort();
     names.dedup();
-    assert_eq!(names.len(), caps.len(), "{}: duplicate capabilities", h.id());
+    assert_eq!(
+        names.len(),
+        caps.len(),
+        "{}: duplicate capabilities",
+        h.id()
+    );
     let sup = |n: &str| caps.iter().any(|c| c.name == n && c.supported);
     assert!(sup("run") && sup("stream") && sup("cancel"), "{}", h.id());
     assert_eq!(sup("steer"), steer, "{}: steer capability", h.id());
@@ -455,9 +460,17 @@ async fn sandbox_scrubs_child_env() {
     let cc = cc.with_sandbox(sb.clone());
     let r = run(&cc, None, false).await;
     let out = r.res.as_ref().expect("sandboxed claude failed");
-    let keys: Vec<&str> = out.message.content.split(',').filter(|s| !s.is_empty()).collect();
+    let keys: Vec<&str> = out
+        .message
+        .content
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
     assert!(keys.contains(&"EXPLICIT_TEST_VAR"), "keys: {keys:?}");
-    assert!(!keys.contains(&"CARGO_MANIFEST_DIR"), "parent env leaked: {keys:?}");
+    assert!(
+        !keys.contains(&"CARGO_MANIFEST_DIR"),
+        "parent env leaked: {keys:?}"
+    );
     assert!(!keys.contains(&"CARGO"), "parent env leaked: {keys:?}");
     assert!(
         keys.iter().all(|k| {
@@ -480,10 +493,18 @@ async fn sandbox_scrubs_child_env() {
     .with_sandbox(sb);
     let r = run(&ac, None, false).await;
     let out = r.res.as_ref().expect("sandboxed acp failed");
-    let keys: Vec<&str> = out.message.content.split(',').filter(|s| !s.is_empty()).collect();
+    let keys: Vec<&str> = out
+        .message
+        .content
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
     assert!(keys.contains(&"EXPLICIT_TEST_VAR"), "keys: {keys:?}");
     assert!(keys.contains(&"ACP_EXPLICIT_VAR"), "keys: {keys:?}");
-    assert!(!keys.contains(&"CARGO_MANIFEST_DIR"), "parent env leaked: {keys:?}");
+    assert!(
+        !keys.contains(&"CARGO_MANIFEST_DIR"),
+        "parent env leaked: {keys:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -514,7 +535,9 @@ async fn sandbox_applies_rlimits_linux() {
 #[tokio::test]
 async fn sandbox_blocks_writes_outside_workspace() {
     if !landlock_supported() {
-        eprintln!("skipping sandbox_blocks_writes_outside_workspace: Landlock unsupported on this kernel");
+        eprintln!(
+            "skipping sandbox_blocks_writes_outside_workspace: Landlock unsupported on this kernel"
+        );
         return;
     }
 
@@ -554,4 +577,3 @@ async fn sandbox_blocks_writes_outside_workspace() {
     assert!(ok_path.exists(), "workspace write should succeed");
     assert!(!escape_path.exists(), "outside write must be blocked");
 }
-

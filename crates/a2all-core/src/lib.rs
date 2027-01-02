@@ -510,9 +510,10 @@ mod tests {
         let empty: SessionSettings = serde_json::from_str("{}").expect("defaults");
         assert_eq!(empty, SessionSettings::default());
 
-        let legacy: SessionSettings =
-            serde_json::from_str(r#"{"model":"gpt-4o-mini","temperature":0.5,"max_tokens":128,"system_prompt":"hi"}"#)
-                .expect("legacy json");
+        let legacy: SessionSettings = serde_json::from_str(
+            r#"{"model":"gpt-4o-mini","temperature":0.5,"max_tokens":128,"system_prompt":"hi"}"#,
+        )
+        .expect("legacy json");
         assert_eq!(legacy.model.as_deref(), Some("gpt-4o-mini"));
         assert_eq!(legacy.context_budget_tokens, None);
         assert_eq!(legacy.max_steps, None);

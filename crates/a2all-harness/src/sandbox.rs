@@ -181,8 +181,7 @@ where
             if is_secret_env_name(name) {
                 return false;
             }
-            DEFAULT_ENV_ALLOWLIST.contains(&name)
-                || config.env_allowlist.iter().any(|a| a == name)
+            DEFAULT_ENV_ALLOWLIST.contains(&name) || config.env_allowlist.iter().any(|a| a == name)
         })
         .collect()
 }

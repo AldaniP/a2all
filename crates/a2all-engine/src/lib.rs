@@ -22,7 +22,6 @@ pub mod context;
 pub mod policy;
 
 use serde::{Deserialize, Serialize};
-use tracing::Instrument;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
+use tracing::Instrument;
 
 const DEFAULT_FREELLMAPI_URL: &str = "http://127.0.0.1:31415/v1";
 const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
@@ -532,7 +532,8 @@ pub struct Engine {
     max_tool_calls: Option<usize>,
     max_turn_tokens: Option<usize>,
     policy: std::sync::RwLock<Option<PermissionPolicy>>,
-    pending_approvals: tokio::sync::RwLock<std::collections::HashMap<String, policy::PendingApproval>>,
+    pending_approvals:
+        tokio::sync::RwLock<std::collections::HashMap<String, policy::PendingApproval>>,
     approval_counter: std::sync::atomic::AtomicU64,
 }
 
@@ -713,8 +714,7 @@ impl Engine {
                 )
                 .await;
                 if guard_cancel_reason.is_none() && !*cancel_rx.borrow() {
-                    *guard_cancel_reason =
-                        Some(format!("policy denied {action_kind}: {reason}"));
+                    *guard_cancel_reason = Some(format!("policy denied {action_kind}: {reason}"));
                     let _ = cancel_tx.send(true);
                 }
             }
@@ -829,12 +829,8 @@ impl Engine {
                 };
                 if let Some(allowed) = outcome {
                     let status = if allowed { "approved" } else { "denied" };
-                    let resolved_ev = policy::approval_resolved_event(
-                        &approval_id,
-                        allowed,
-                        status,
-                        policy_mode,
-                    );
+                    let resolved_ev =
+                        policy::approval_resolved_event(&approval_id, allowed, status, policy_mode);
                     self.handle_stream_event(
                         notify,
                         ctx,
@@ -847,8 +843,7 @@ impl Engine {
                     )
                     .await;
                     if !allowed && guard_cancel_reason.is_none() && !*cancel_rx.borrow() {
-                        *guard_cancel_reason =
-                            Some(format!("approval denied for {action_kind}"));
+                        *guard_cancel_reason = Some(format!("approval denied for {action_kind}"));
                         let _ = cancel_tx.send(true);
                     }
                 } else {
@@ -1484,7 +1479,12 @@ impl Engine {
                     });
                     self.store
                         .append_message_with_meta(session_id, &out, Some(&meta))?;
-                    tracing::info!(harness_id, latency_ms, total_tokens = tot_tok, "turn finished");
+                    tracing::info!(
+                        harness_id,
+                        latency_ms,
+                        total_tokens = tot_tok,
+                        "turn finished"
+                    );
                     Ok(out)
                 }
                 Err(err) => {
@@ -1712,11 +1712,8 @@ impl Engine {
             let mut history = history;
             if let Some(budget) = self.effective_context_budget(Some(&session_obj)) {
                 let primary_provider = self.provider_record(&primary_harness_id);
-                let primary_opts = self.merge_options(
-                    &req.options,
-                    Some(&session_obj),
-                    primary_provider.as_ref(),
-                );
+                let primary_opts =
+                    self.merge_options(&req.options, Some(&session_obj), primary_provider.as_ref());
                 let sys_tokens = primary_opts
                     .system_prompt
                     .as_deref()
@@ -1956,9 +1953,8 @@ impl Engine {
                             tot_tok,
                             Some(elapsed_ms),
                             !out.cancelled,
-                            out.cancelled.then_some(
-                                guard_cancel_reason.as_deref().unwrap_or("cancelled"),
-                            ),
+                            out.cancelled
+                                .then_some(guard_cancel_reason.as_deref().unwrap_or("cancelled")),
                         );
                         final_outcome = Some(Ok((candidate_id.clone(), out)));
                         break;
@@ -2050,8 +2046,11 @@ impl Engine {
                         "cancelled": out.cancelled,
                     });
                     if !out.cancelled || !out.message.content.is_empty() {
-                        self.store
-                            .append_message_with_meta(session_id, &out.message, Some(&meta))?;
+                        self.store.append_message_with_meta(
+                            session_id,
+                            &out.message,
+                            Some(&meta),
+                        )?;
                     }
                     if out.cancelled && !saw_cancelled.load(Ordering::Relaxed) {
                         let ev = TurnEvent::Cancelled {
@@ -3385,7 +3384,9 @@ impl ConcurrentService for RpcService {
                 let allow = params
                     .get("allow")
                     .and_then(Value::as_bool)
-                    .ok_or_else(|| invalid_params("approval.resolve requires boolean params.allow"))?;
+                    .ok_or_else(|| {
+                        invalid_params("approval.resolve requires boolean params.allow")
+                    })?;
                 self.engine.resolve_approval(id, allow).await
             }
             "policy.audit" => {
@@ -3957,8 +3958,10 @@ impl Service for RpcService {
     }
 }
 
-
-fn parse_optional_positive_u32(value: &Value, field: &str) -> std::result::Result<Option<u32>, RpcError> {
+fn parse_optional_positive_u32(
+    value: &Value,
+    field: &str,
+) -> std::result::Result<Option<u32>, RpcError> {
     if value.is_null() {
         return Ok(None);
     }
@@ -4093,7 +4096,8 @@ fn redact_prefix(input: &str, prefix: &str) -> String {
         };
         let start = idx + rel;
         let val_start = start + prefix.len();
-        let prev_is_word = start > 0 && input[..start].chars().next_back().is_some_and(is_word_char);
+        let prev_is_word =
+            start > 0 && input[..start].chars().next_back().is_some_and(is_word_char);
         if prev_is_word {
             out.push_str(&input[idx..val_start]);
             idx = val_start;
@@ -4142,7 +4146,11 @@ fn redact_auth_scheme(input: &str, scheme: &str) -> String {
                     .map(|i| val_start + i)
                     .unwrap_or(input.len());
                 (val_start, end)
-            } else if let Some(q) = input[val_start..].chars().next().filter(|c| *c == '"' || *c == '\'') {
+            } else if let Some(q) = input[val_start..]
+                .chars()
+                .next()
+                .filter(|c| *c == '"' || *c == '\'')
+            {
                 let inner_start = val_start + q.len_utf8();
                 let inner_end = find_closing_quote(&input[inner_start..], q)
                     .map(|i| inner_start + i)
@@ -4205,14 +4213,23 @@ fn redact_key_value(input: &str, key: &str) -> String {
         let trimmed = rest.trim_start_matches([' ', '\t', '"', '\'']);
         let after_ws = key_end + (rest.len() - trimmed.len());
         if !prev_is_word {
-            if let Some(after_sep) = trimmed.strip_prefix('=').or_else(|| trimmed.strip_prefix(':')) {
+            if let Some(after_sep) = trimmed
+                .strip_prefix('=')
+                .or_else(|| trimmed.strip_prefix(':'))
+            {
                 let after_sep_ws = after_sep.trim_start_matches([' ', '\t']);
-                let quote = after_sep_ws.chars().next().filter(|c| *c == '"' || *c == '\'');
+                let quote = after_sep_ws
+                    .chars()
+                    .next()
+                    .filter(|c| *c == '"' || *c == '\'');
                 let val_start = after_ws
                     + 1
                     + (after_sep.len() - after_sep_ws.len())
                     + quote.map_or(0, char::len_utf8);
-                if key == "authorization" && quote.is_none() && is_redacted_auth_value(&input[val_start..]) {
+                if key == "authorization"
+                    && quote.is_none()
+                    && is_redacted_auth_value(&input[val_start..])
+                {
                     out.push_str(&input[idx..val_start]);
                     idx = val_start;
                     continue;
@@ -4992,7 +5009,8 @@ mod tests {
         assert!(redacted.contains("token limit"));
         assert!(redacted.contains("total_tokens=42"));
 
-        let digest = redact_for_log("Authorization: Digest username=\"alice\", response=\"deadbeef\"");
+        let digest =
+            redact_for_log("Authorization: Digest username=\"alice\", response=\"deadbeef\"");
         assert!(!digest.contains("alice"));
         assert!(!digest.contains("deadbeef"));
 
@@ -5002,7 +5020,8 @@ mod tests {
         let custom_auth = redact_for_log("Authorization: CustomScheme customsec99");
         assert!(!custom_auth.contains("customsec99"));
 
-        let extra_keys = redact_for_log("x-api-key: xkey77 client_secret=csec88 secret=topsec11 passwd=pw99");
+        let extra_keys =
+            redact_for_log("x-api-key: xkey77 client_secret=csec88 secret=topsec11 passwd=pw99");
         assert!(!extra_keys.contains("xkey77"));
         assert!(!extra_keys.contains("csec88"));
         assert!(!extra_keys.contains("topsec11"));
@@ -5284,7 +5303,11 @@ mod tests {
             .with_mock("mock");
         let svc = RpcService::new(engine);
         let created = svc
-            .on_request("session.create", &json!({"title": "s"}), StreamWriter::noop())
+            .on_request(
+                "session.create",
+                &json!({"title": "s"}),
+                StreamWriter::noop(),
+            )
             .await
             .unwrap();
         let sid = created["id"].as_i64().unwrap();
@@ -5399,12 +5422,27 @@ mod tests {
         assert!(res.is_err());
 
         let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-        assert!(logged.contains("session_id="), "missing session_id in: {logged}");
+        assert!(
+            logged.contains("session_id="),
+            "missing session_id in: {logged}"
+        );
         assert!(logged.contains("turn_id="), "missing turn_id in: {logged}");
-        assert!(logged.contains("turn started"), "missing turn started in: {logged}");
-        assert!(logged.contains("token usage"), "missing token usage in: {logged}");
-        assert!(logged.contains("provider error"), "missing provider error in: {logged}");
-        assert!(!logged.contains(prompt_secret), "leaked prompt in: {logged}");
+        assert!(
+            logged.contains("turn started"),
+            "missing turn started in: {logged}"
+        );
+        assert!(
+            logged.contains("token usage"),
+            "missing token usage in: {logged}"
+        );
+        assert!(
+            logged.contains("provider error"),
+            "missing provider error in: {logged}"
+        );
+        assert!(
+            !logged.contains(prompt_secret),
+            "leaked prompt in: {logged}"
+        );
         assert!(
             !logged.contains("sk-super-secret-value"),
             "leaked secret in: {logged}"

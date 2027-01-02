@@ -26,7 +26,10 @@ pub fn parse_positive_usize(raw: &str) -> Option<usize> {
 
 /// Parse a positive `usize` from an environment variable.
 pub fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name).ok().as_deref().and_then(parse_positive_usize)
+    std::env::var(name)
+        .ok()
+        .as_deref()
+        .and_then(parse_positive_usize)
 }
 
 /// Outcome of applying the context budget.
